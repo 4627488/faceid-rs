@@ -1,0 +1,9 @@
+[package]
+name = "faceid-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pluggable multi-user biometric template storage (TPM 2.0 systemd-creds / host-key / plain BioHash)"
+
+[dependencies]
+faceid-core = { path = "../faceid-core" }

@@ -1,0 +1,17 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit tests (core + vault + pam)
+        run: |
+          cargo test -p faceid-core -p faceid-vault
+          cargo check -p pam-faceid -p faceid-sensors

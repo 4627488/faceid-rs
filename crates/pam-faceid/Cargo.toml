@@ -1,0 +1,12 @@
+[package]
+name = "pam-faceid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency pure-Rust Linux PAM module for faceid-rs (fail-closed, multi-user)"
+
+[lib]
+name = "pam_faceid"
+crate-type = ["cdylib"]
+
+[dependencies]

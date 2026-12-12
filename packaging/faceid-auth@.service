@@ -1,0 +1,24 @@
+[Unit]
+Description=faceid-rs Pure-Rust Biometric Authentication Worker
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/faceid-authd
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=40
+TimeoutStopSec=2
+UMask=0077
+Environment=PATH=/usr/bin:/usr/local/bin LANG=C.UTF-8
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ReadWritePaths=/run/faceid-rs /var/lib/faceid-rs
+# If using dio5644-ir-dkms, also add: /sys/bus/i2c/devices/i2c-DIOO5644:00/pulse

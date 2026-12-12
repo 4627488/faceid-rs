@@ -1,0 +1,12 @@
+[package]
+name = "faceid-authd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust multi-user biometric authentication daemon and CLI (IR+RGB, BioHash, TPM 2.0)"
+
+[dependencies]
+faceid-core = { path = "../faceid-core" }
+faceid-vault = { path = "../faceid-vault" }
+faceid-onnx = { path = "../faceid-onnx" }
+faceid-sensors = { path = "../faceid-sensors" }

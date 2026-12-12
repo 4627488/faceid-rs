@@ -1,0 +1,48 @@
+# /etc/faceid-rs/config.toml
+# Copy this file to /etc/faceid-rs/config.toml and adjust for your hardware.
+# Run `sudo faceid-authd detect` to discover your IR/RGB devices and TPM 2.0 status.
+
+[general]
+models_dir = "/usr/local/share/faceid-models"
+vault_dir = "/var/lib/faceid-rs"
+# auto | tpm2 | host | plain
+vault_backend = "auto"
+socket_path = "/run/faceid-rs/auth.sock"
+lock_path = "/run/faceid-rs/capture.lock"
+
+[sensors]
+# auto | uvc | ipu_raw_hm1092 | disabled
+ir_backend = "auto"
+ir_device = "/dev/video2"
+
+# auto | uvc | libcamera | disabled
+rgb_backend = "auto"
+rgb_device = "/dev/video0"
+# Optional: specific libcamera camera-name for Intel IPU6 / MIPI sensors
+# libcamera_name = "\\_SB_.PC00.LNK0"
+
+# auto | auto_uvc | sysfs_pulse | none
+emitter_backend = "auto"
+emitter_sysfs_path = "/sys/bus/i2c/devices/i2c-DIOO5644:00/pulse"
+
+[matching]
+ir_threshold = 0.46
+rgb_threshold = 0.48
+# Windows Hello-like dark-room fallback: active IR high-confidence match ONLY when raw RGB is dark
+dark_fallback_enabled = true
+dark_rgb_mean_threshold = 18.0
+dark_ir_threshold = 0.58
+max_pair_skew_ms = 250.0
+max_spatial_delta = 0.28
+face_timeout_secs = 5
+total_timeout_secs = 30
+
+[adaptive]
+# Anti-drift Anchor + Adaptive dual-bank self-learning
+enabled = true
+max_per_sensor = 8
+cooldown_secs = 60
+ir_anchor_min = 0.62
+rgb_anchor_min = 0.64
+novelty_max_sim = 0.88
+anchor_floor = 0.40
