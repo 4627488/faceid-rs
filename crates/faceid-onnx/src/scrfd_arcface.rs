@@ -1,11 +1,51 @@
 //! Pure-Rust InsightFace SCRFD (`det_500m.onnx`) + 5-point Umeyama similarity alignment
 //! + ArcFace WebFace600K (`w600k_mbf.onnx`, 512D L2-normalized cosine embeddings).
 
+use crate::npu_auth::OvNpuSession;
 use crate::ort::OrtSession;
 
 pub const EMBEDDING_DIM: usize = 512;
 const DET_SIZE: usize = 640;
 const REC_SIZE: usize = 112;
+
+enum InferenceSession {
+    Ort(OrtSession),
+    OvNpu(OvNpuSession),
+}
+
+impl InferenceSession {
+    fn load(path: &str, static_shape: &[i64], use_npu: bool, cache_dir: &str) -> Result<Self, String> {
+        if use_npu && crate::has_compiled_npu_support() {
+            if let Ok(ov) = OvNpuSession::load(path, static_shape, cache_dir) {
+                return Ok(Self::OvNpu(ov));
+            }
+        }
+        Ok(Self::Ort(OrtSession::load(path, 2)?))
+    }
+
+    fn is_npu(&self) -> bool {
+        matches!(self, Self::OvNpu(_))
+    }
+
+    fn num_outputs(&self) -> usize {
+        match self {
+            Self::Ort(s) => s.num_outputs(),
+            Self::OvNpu(s) => s.num_outputs(),
+        }
+    }
+
+    fn run_f32(
+        &mut self,
+        input: &[f32],
+        shape: &[i64],
+        out_bufs: &mut [Vec<f32>],
+    ) -> Result<Vec<usize>, String> {
+        match self {
+            Self::Ort(s) => s.run_f32(input, shape, out_bufs),
+            Self::OvNpu(s) => s.run_f32(input, shape, out_bufs),
+        }
+    }
+}
 
 /// InsightFace official 5-point reference landmarks on a 112x112 aligned crop.
 const ARCFACE_DST: [(f64, f64); 5] = [
@@ -34,8 +74,8 @@ pub struct FaceResult {
 }
 
 pub struct FacePipeline {
-    det_sess: OrtSession,
-    rec_sess: OrtSession,
+    det_sess: InferenceSession,
+    rec_sess: Option<InferenceSession>,
     det_input: Vec<f32>,
     det_outputs: Vec<Vec<f32>>,
     rec_input: Vec<f32>,
@@ -44,14 +84,31 @@ pub struct FacePipeline {
 
 impl FacePipeline {
     pub fn load(det_path: &str, rec_path: &str) -> Result<Self, String> {
-        let det_sess = OrtSession::load(det_path, 2)?;
-        let rec_sess = OrtSession::load(rec_path, 2)?;
+        Self::load_with_npu(det_path, Some(rec_path), false, "")
+    }
+
+    /// Load SCRFD face detector (and optional baseline ArcFace recognizer), automatically
+    /// offloading to Intel NPU via OpenVINO when `use_npu` is enabled and falling back to
+    /// ONNX Runtime CPU otherwise.
+    pub fn load_with_npu(
+        det_path: &str,
+        rec_path: Option<&str>,
+        use_npu: bool,
+        cache_dir: &str,
+    ) -> Result<Self, String> {
+        let det_shape = [1i64, 3, DET_SIZE as i64, DET_SIZE as i64];
+        let rec_shape = [1i64, 3, REC_SIZE as i64, REC_SIZE as i64];
+        let det_sess = InferenceSession::load(det_path, &det_shape, use_npu, cache_dir)?;
         if det_sess.num_outputs() != 9 {
             return Err(format!(
-                "expected 9 outputs from SCRFD det_500m, got {}",
+                "expected 9 outputs from SCRFD detector, got {}",
                 det_sess.num_outputs()
             ));
         }
+        let rec_sess = match rec_path {
+            Some(p) => Some(InferenceSession::load(p, &rec_shape, use_npu, cache_dir)?),
+            None => None,
+        };
         // Pre-allocate output buffers generously for 640x640 SCRFD (max 128000 floats for stride-8 kps)
         let det_outputs = vec![
             vec![0.0f32; 16384],
@@ -74,6 +131,14 @@ impl FacePipeline {
             rec_input: vec![0.0f32; 3 * REC_SIZE * REC_SIZE],
             rec_outputs,
         })
+    }
+
+    pub fn det_is_npu(&self) -> bool {
+        self.det_sess.is_npu()
+    }
+
+    pub fn rec_is_npu(&self) -> bool {
+        self.rec_sess.as_ref().is_some_and(InferenceSession::is_npu)
     }
 
     /// Detect single valid face and return Umeyama-aligned 112x112 NCHW float buffer for NPU ResNet50.
@@ -342,9 +407,11 @@ impl FacePipeline {
         }
 
         let shape = [1i64, 3, REC_SIZE as i64, REC_SIZE as i64];
-        let lens = self
+        let rec_sess = self
             .rec_sess
-            .run_f32(&self.rec_input, &shape, &mut self.rec_outputs)?;
+            .as_mut()
+            .ok_or_else(|| "baseline recognizer session was not loaded".to_string())?;
+        let lens = rec_sess.run_f32(&self.rec_input, &shape, &mut self.rec_outputs)?;
         if lens[0] != EMBEDDING_DIM {
             return Err(format!("unexpected ArcFace output dim {}", lens[0]));
         }
