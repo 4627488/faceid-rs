@@ -67,9 +67,8 @@ sudo systemctl enable --now faceid-auth.socket faceid-auth.service
 sudo faceid-authd detect
 sudo faceid-authd probe
 
-# 2. Enroll IR and RGB anchors for your user (sealed into TPM 2.0 as BioHashes)
-sudo faceid-authd enroll "$USER" ir 4
-sudo faceid-authd enroll "$USER" rgb 4
+# 2. Enroll IR + RGB anchors simultaneously in one pass (sealed into TPM 2.0 as BioHashes)
+sudo faceid-authd enroll "$USER"
 
 # 3. Test live 5-layer verification (or launch the GUI control panel: `faceid-panel`)
 sudo faceid-authd test "$USER"

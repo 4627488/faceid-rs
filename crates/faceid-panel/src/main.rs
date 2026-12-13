@@ -235,21 +235,12 @@ mod app {
         probe_status_async();
     }
 
-    extern "C" fn on_enroll_ir(_btn: *mut GtkWidget, _data: *mut c_void) {
+    extern "C" fn on_enroll_both(_btn: *mut GtkWidget, _data: *mut c_void) {
         let user = current_user();
         run_command_async(
-            "Enroll IR Face",
+            "Enroll Face (IR + RGB)",
             "pkexec".to_string(),
-            vec![authd_bin().to_string(), "enroll".to_string(), user, "ir".to_string(), "4".to_string()],
-        );
-    }
-
-    extern "C" fn on_enroll_rgb(_btn: *mut GtkWidget, _data: *mut c_void) {
-        let user = current_user();
-        run_command_async(
-            "Enroll RGB Face",
-            "pkexec".to_string(),
-            vec![authd_bin().to_string(), "enroll".to_string(), user, "rgb".to_string(), "4".to_string()],
+            vec![authd_bin().to_string(), "enroll".to_string(), user, "both".to_string(), "4".to_string()],
         );
     }
 
@@ -376,29 +367,17 @@ mod app {
             let g2_t = cstr("Biometric Enrollment &amp; Verification");
             adw_preferences_group_set_title(grp_bio, g2_t.as_ptr());
 
-            let (r_ir, b_ir) = make_action_row(
-                "Enroll Infrared (IR) Face",
-                "Capture 4 active-illuminated IR anchors sealed to TPM 2.0",
-                Some("Enroll IR"),
+            let (r_enroll, b_enroll) = make_action_row(
+                "Enroll Face (IR + RGB Simultaneous)",
+                "Capture synchronized IR &amp; RGB anchors in one pass and seal to TPM 2.0",
+                Some("Enroll Face"),
                 Some("suggested-action"),
             );
-            if let Some(b) = b_ir {
-                connect_clicked(b, on_enroll_ir);
+            if let Some(b) = b_enroll {
+                connect_clicked(b, on_enroll_both);
                 action_buttons.push(b);
             }
-            adw_preferences_group_add(grp_bio, r_ir);
-
-            let (r_rgb, b_rgb) = make_action_row(
-                "Enroll RGB Face",
-                "Capture 4 RGB anchors for dual-sensor simultaneous verification",
-                Some("Enroll RGB"),
-                Some("suggested-action"),
-            );
-            if let Some(b) = b_rgb {
-                connect_clicked(b, on_enroll_rgb);
-                action_buttons.push(b);
-            }
-            adw_preferences_group_add(grp_bio, r_rgb);
+            adw_preferences_group_add(grp_bio, r_enroll);
 
             let (r_test, b_test) = make_action_row(
                 "Test Live Unlock",

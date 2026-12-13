@@ -898,14 +898,117 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
         Err(_) => ProfileBank::new_empty()?,
     };
 
-    let mut collected: Vec<(u64, BioHash)> = Vec::new();
+    let mut collected_ir: Vec<(u64, BioHash)> = Vec::new();
+    let mut collected_rgb: Vec<(u64, BioHash)> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(25);
     let mut last_cap = Instant::now() - Duration::from_secs(2);
 
-    if sensor == "ir" {
+    if sensor == "both" {
+        let rgb_opt = open_rgb_source(cfg).ok().flatten();
+        let mut ir_opt = open_ir_source(cfg).ok().flatten();
+        if ir_opt.is_none() && rgb_opt.is_none() {
+            return Err("no usable IR or RGB sensor available".to_string());
+        }
+        if let Some(ref mut ir) = ir_opt {
+            let _ = ir.read_frame(300);
+        }
+        let target_ir = if ir_opt.is_some() { count } else { 0 };
+        let target_rgb = if rgb_opt.is_some() { count } else { 0 };
+        let eng_name = if engines.npu.is_some() { "npu_r50" } else { "cpu_mbf" };
+
+        while (collected_ir.len() < target_ir || collected_rgb.len() < target_rgb)
+            && Instant::now() < deadline
+        {
+            let mut got_ir = None;
+            if let Some(ref mut ir) = ir_opt {
+                if collected_ir.len() < target_ir {
+                    ir.trigger_emitter_if_ready();
+                    if let Some(frame) = ir.read_frame(300) {
+                        if !ir.has_active_emitter() || frame.metric >= ir.min_illuminated_span() {
+                            if last_cap.elapsed() >= Duration::from_millis(350) {
+                                if let Some((det, _, mut emb)) = engines.detect_and_encode_best(
+                                    &frame.rgb,
+                                    frame.width,
+                                    frame.height,
+                                    0.55,
+                                )? {
+                                    let hash = compute_biohash(&emb, &bank.salt);
+                                    zeroize_f32(&mut emb);
+                                    got_ir = Some((det.score, hash));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut got_rgb = None;
+            if let Some(ref rgb) = rgb_opt {
+                if collected_rgb.len() < target_rgb && last_cap.elapsed() >= Duration::from_millis(350) {
+                    if let Some(frame) = rgb.latest_frame() {
+                        let det_thresh = if frame.metric < 30.0 { 0.45 } else { 0.55 };
+                        if let Some((det, _, mut emb)) = engines.detect_and_encode_best(
+                            &frame.rgb,
+                            frame.width,
+                            frame.height,
+                            det_thresh,
+                        )? {
+                            let hash = compute_biohash(&emb, &bank.salt);
+                            zeroize_f32(&mut emb);
+                            got_rgb = Some((det.score, hash));
+                        }
+                    }
+                }
+            }
+
+            if got_ir.is_some() || got_rgb.is_some() {
+                let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                if let Some((sc, h)) = got_ir {
+                    collected_ir.push((ts, h));
+                    if got_rgb.is_none() {
+                        println!("PROGRESS ir {}/{} score={:.3} engine={eng_name}", collected_ir.len(), target_ir, sc);
+                    }
+                }
+                if let Some((sc, h)) = got_rgb {
+                    collected_rgb.push((ts, h));
+                    if got_ir.is_none() {
+                        println!("PROGRESS rgb {}/{} score={:.3} engine={eng_name}", collected_rgb.len(), target_rgb, sc);
+                    }
+                }
+                if let (Some((ir_sc, _)), Some((rgb_sc, _))) = (got_ir, got_rgb) {
+                    println!(
+                        "PROGRESS ir+rgb IR={}/{}({:.3}) RGB={}/{}({:.3}) engine={eng_name}",
+                        collected_ir.len(), target_ir, ir_sc,
+                        collected_rgb.len(), target_rgb, rgb_sc
+                    );
+                }
+                last_cap = Instant::now();
+            } else if ir_opt.is_none() {
+                thread::sleep(Duration::from_millis(30));
+            }
+        }
+
+        if collected_ir.is_empty() && collected_rgb.is_empty() {
+            return Err("no IR or RGB face captured".to_string());
+        }
+        if !collected_ir.is_empty() {
+            bank.ir_anchor.extend(collected_ir);
+            if bank.ir_anchor.len() > 12 {
+                let drain = bank.ir_anchor.len() - 12;
+                bank.ir_anchor.drain(0..drain);
+            }
+        }
+        if !collected_rgb.is_empty() {
+            bank.rgb_anchor.extend(collected_rgb);
+            if bank.rgb_anchor.len() > 12 {
+                let drain = bank.rgb_anchor.len() - 12;
+                bank.rgb_anchor.drain(0..drain);
+            }
+        }
+    } else if sensor == "ir" {
         let mut ir = open_ir_source(cfg)?.ok_or("IR backend is disabled in config")?;
         let _ = ir.read_frame(300);
-        while collected.len() < count && Instant::now() < deadline {
+        while collected_ir.len() < count && Instant::now() < deadline {
             ir.trigger_emitter_if_ready();
             let Some(frame) = ir.read_frame(300) else { continue };
             if ir.has_active_emitter() && frame.metric < ir.min_illuminated_span() {
@@ -920,28 +1023,28 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                 let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 let hash = compute_biohash(&emb, &bank.salt);
                 zeroize_f32(&mut emb);
-                collected.push((ts, hash));
+                collected_ir.push((ts, hash));
                 last_cap = Instant::now();
                 println!(
                     "PROGRESS ir {}/{} score={:.3} engine={}",
-                    collected.len(),
+                    collected_ir.len(),
                     count,
                     det.score,
                     if engines.npu.is_some() { "npu_r50" } else { "cpu_mbf" }
                 );
             }
         }
-        if collected.is_empty() {
+        if collected_ir.is_empty() {
             return Err("no IR face captured".to_string());
         }
-        bank.ir_anchor.extend(collected);
+        bank.ir_anchor.extend(collected_ir);
         if bank.ir_anchor.len() > 12 {
             let drain = bank.ir_anchor.len() - 12;
             bank.ir_anchor.drain(0..drain);
         }
     } else if sensor == "rgb" {
         let rgb = open_rgb_source(cfg)?.ok_or("RGB backend is disabled in config")?;
-        while collected.len() < count && Instant::now() < deadline {
+        while collected_rgb.len() < count && Instant::now() < deadline {
             let Some(frame) = rgb.latest_frame() else {
                 thread::sleep(Duration::from_millis(30));
                 continue;
@@ -956,27 +1059,27 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                 let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 let hash = compute_biohash(&emb, &bank.salt);
                 zeroize_f32(&mut emb);
-                collected.push((ts, hash));
+                collected_rgb.push((ts, hash));
                 last_cap = Instant::now();
                 println!(
                     "PROGRESS rgb {}/{} score={:.3} engine={}",
-                    collected.len(),
+                    collected_rgb.len(),
                     count,
                     det.score,
                     if engines.npu.is_some() { "npu_r50" } else { "cpu_mbf" }
                 );
             }
         }
-        if collected.is_empty() {
+        if collected_rgb.is_empty() {
             return Err("no RGB face captured".to_string());
         }
-        bank.rgb_anchor.extend(collected);
+        bank.rgb_anchor.extend(collected_rgb);
         if bank.rgb_anchor.len() > 12 {
             let drain = bank.rgb_anchor.len() - 12;
             bank.rgb_anchor.drain(0..drain);
         }
     } else {
-        return Err("sensor must be 'ir' or 'rgb'".to_string());
+        return Err("sensor must be 'both', 'ir', or 'rgb'".to_string());
     }
 
     vault.save(username, &bank)?;
@@ -1111,7 +1214,7 @@ fn print_usage() {
     eprintln!("  faceid-authd                          (one-shot systemd socket daemon, Accept=yes)");
     eprintln!("  faceid-authd detect                   (probe IR/RGB/NPU/TPM2 hardware)");
     eprintln!("  faceid-authd probe                    (live NPU Attention + MiniFASNetV2 probe)");
-    eprintln!("  faceid-authd enroll <user> <ir|rgb> [count]");
+    eprintln!("  faceid-authd enroll <user> [both|ir|rgb] [count]");
     eprintln!("  faceid-authd test <user>");
     eprintln!("  faceid-authd revoke <user>            (delete & revoke user BioHash template)");
     eprintln!("  faceid-authd status [user]");
@@ -1139,8 +1242,8 @@ fn main() {
                 print_usage();
                 std::process::exit(2);
             };
-            let sensor = args.get(3).map(|s| s.as_str()).unwrap_or("ir");
-            let count = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let sensor = args.get(3).map(|s| s.as_str()).unwrap_or("both");
+            let count = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(4);
             cli_enroll(&cfg, user, sensor, count)
         }
         "test" => {
