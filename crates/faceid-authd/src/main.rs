@@ -1032,6 +1032,47 @@ fn cli_detect() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EnrollPose {
+    Front,
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl EnrollPose {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Front => "front",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+
+    fn matches(self, kps: &[(f32, f32); 5]) -> bool {
+        let eye_mid_x = 0.5 * (kps[0].0 + kps[1].0);
+        let eye_mid_y = 0.5 * (kps[0].1 + kps[1].1);
+        let mouth_mid_y = 0.5 * (kps[3].1 + kps[4].1);
+        let eye_dist = ((kps[1].0 - kps[0].0).powi(2) + (kps[1].1 - kps[0].1).powi(2))
+            .sqrt()
+            .max(1.0);
+        let em_dist = (mouth_mid_y - eye_mid_y).max(1.0);
+        let yaw = (kps[2].0 - eye_mid_x) / eye_dist;
+        let pitch = (kps[2].1 - eye_mid_y) / em_dist;
+
+        match self {
+            Self::Front => yaw.abs() <= 0.15 && (0.38..=0.62).contains(&pitch),
+            Self::Left => yaw <= -0.12,
+            Self::Right => yaw >= 0.12,
+            Self::Up => pitch <= 0.45,
+            Self::Down => pitch >= 0.57,
+        }
+    }
+}
+
 fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Result<(), String> {
     validate_username(username)?;
     let vault = open_vault(cfg);
@@ -1043,7 +1084,7 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
 
     let mut collected_ir: Vec<(u64, BioHash)> = Vec::new();
     let mut collected_rgb: Vec<(u64, BioHash)> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + Duration::from_secs(45);
     let mut last_cap = Instant::now() - Duration::from_secs(2);
 
     if sensor == "both" {
@@ -1055,30 +1096,49 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
         if let Some(ref mut ir) = ir_opt {
             let _ = ir.read_frame(300);
         }
-        let target_ir = if ir_opt.is_some() { count } else { 0 };
-        let target_rgb = if rgb_opt.is_some() { count } else { 0 };
+        let pose_plan: Vec<EnrollPose> = [
+            EnrollPose::Front,
+            EnrollPose::Left,
+            EnrollPose::Right,
+            EnrollPose::Up,
+            EnrollPose::Down,
+        ]
+        .into_iter()
+        .cycle()
+        .take(count.clamp(1, 8))
+        .collect();
+        let total = pose_plan.len();
         let eng_name = if engines.npu.is_some() { "npu_r50" } else { "cpu_mbf" };
+        const MAX_DUP_SIM: f32 = 0.90;
 
-        while (collected_ir.len() < target_ir || collected_rgb.len() < target_rgb)
-            && Instant::now() < deadline
-        {
-            let mut got_ir = None;
-            let mut preview_ir: Option<(Vec<u8>, usize, usize, Option<FaceDetection>, Option<Vec<(f32, f32)>>)> = None;
+        // Hold last illuminated IR & RGB frames so the live preview NEVER flickers black during IR pulse gaps.
+        let mut last_ir_vis: Option<(Vec<u8>, usize, usize, Option<FaceDetection>, Option<Vec<(f32, f32)>>)> = None;
+        let mut last_rgb_vis: Option<(Vec<u8>, usize, usize, Option<FaceDetection>, Option<Vec<(f32, f32)>>)> = None;
+
+        let mut stage = 0usize;
+        let mut announced_stage = usize::MAX;
+
+        while stage < total && Instant::now() < deadline {
+            let target_pose = pose_plan[stage];
+            if announced_stage != stage {
+                println!("POSE {stage}/{total} {}", target_pose.tag());
+                announced_stage = stage;
+            }
+
+            let mut cur_ir_sample: Option<(f32, BioHash, [(f32, f32); 5])> = None;
             if let Some(ref mut ir) = ir_opt {
                 ir.trigger_emitter_if_ready();
-                if let Some(frame) = ir.read_frame(300) {
+                if let Some(frame) = ir.read_frame(250) {
                     let lit = !ir.has_active_emitter() || frame.metric >= ir.min_illuminated_span();
-                    let mut ir_det_opt = None;
-                    let mut ir_lmk_opt = None;
-                    if lit && collected_ir.len() < target_ir && last_cap.elapsed() >= Duration::from_millis(350) {
+                    if lit {
+                        let mut ir_det_opt = None;
+                        let mut ir_lmk_opt = None;
                         if let Some((det, _, mut emb)) = engines.detect_and_encode_best(
                             &frame.rgb,
                             frame.width,
                             frame.height,
                             0.55,
                         )? {
-                            let hash = compute_biohash(&emb, &bank.salt);
-                            zeroize_f32(&mut emb);
                             if let Some(ref mut npu) = engines.npu {
                                 ir_lmk_opt = npu
                                     .landmarks_106(
@@ -1089,85 +1149,121 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                                     )
                                     .ok();
                             }
-                            ir_det_opt = Some(det.clone());
-                            got_ir = Some((det.score, hash));
-                        }
-                    }
-                    if lit {
-                        preview_ir = Some((frame.rgb, frame.width, frame.height, ir_det_opt, ir_lmk_opt));
-                    }
-                }
-            }
-
-            let mut got_rgb = None;
-            let mut preview_rgb: Option<(Vec<u8>, usize, usize, Option<FaceDetection>, Option<Vec<(f32, f32)>>)> = None;
-            if let Some(ref rgb) = rgb_opt {
-                if let Some(frame) = rgb.latest_frame() {
-                    let mut rgb_det_opt = None;
-                    let mut rgb_lmk_opt = None;
-                    if collected_rgb.len() < target_rgb && last_cap.elapsed() >= Duration::from_millis(350) {
-                        let det_thresh = if frame.metric < 30.0 { 0.45 } else { 0.55 };
-                        if let Some((det, _, mut emb)) = engines.detect_and_encode_best(
-                            &frame.rgb,
-                            frame.width,
-                            frame.height,
-                            det_thresh,
-                        )? {
                             let hash = compute_biohash(&emb, &bank.salt);
                             zeroize_f32(&mut emb);
-                            if let Some(ref mut npu) = engines.npu {
-                                rgb_lmk_opt = npu
-                                    .landmarks_106(
-                                        &frame.rgb,
-                                        frame.width,
-                                        frame.height,
-                                        [det.x1, det.y1, det.x2, det.y2],
-                                    )
-                                    .ok();
-                            }
-                            rgb_det_opt = Some(det.clone());
-                            got_rgb = Some((det.score, hash));
+                            cur_ir_sample = Some((det.score, hash, det.kps));
+                            ir_det_opt = Some(det);
                         }
+                        last_ir_vis = Some((frame.rgb, frame.width, frame.height, ir_det_opt, ir_lmk_opt));
                     }
-                    preview_rgb = Some((frame.rgb, frame.width, frame.height, rgb_det_opt, rgb_lmk_opt));
                 }
             }
 
-            if preview_rgb.is_some() || preview_ir.is_some() {
+            let mut cur_rgb_sample: Option<(f32, BioHash, [(f32, f32); 5])> = None;
+            if let Some(ref rgb) = rgb_opt {
+                if let Some(frame) = rgb.latest_frame() {
+                    let det_thresh = if frame.metric < 30.0 { 0.45 } else { 0.55 };
+                    let mut rgb_det_opt = None;
+                    let mut rgb_lmk_opt = None;
+                    if let Some((det, _, mut emb)) = engines.detect_and_encode_best(
+                        &frame.rgb,
+                        frame.width,
+                        frame.height,
+                        det_thresh,
+                    )? {
+                        if let Some(ref mut npu) = engines.npu {
+                            rgb_lmk_opt = npu
+                                .landmarks_106(
+                                    &frame.rgb,
+                                    frame.width,
+                                    frame.height,
+                                    [det.x1, det.y1, det.x2, det.y2],
+                                )
+                                .ok();
+                        }
+                        let hash = compute_biohash(&emb, &bank.salt);
+                        zeroize_f32(&mut emb);
+                        cur_rgb_sample = Some((det.score, hash, det.kps));
+                        rgb_det_opt = Some(det);
+                    }
+                    last_rgb_vis = Some((frame.rgb, frame.width, frame.height, rgb_det_opt, rgb_lmk_opt));
+                }
+            }
+
+            if last_rgb_vis.is_some() || last_ir_vis.is_some() {
                 meta_history::write_preview_frame(
-                    preview_rgb.as_ref().map(|(b, w, h, d, l)| (b.as_slice(), *w, *h, d.as_ref(), l.as_deref())),
-                    preview_ir.as_ref().map(|(b, w, h, d, l)| (b.as_slice(), *w, *h, d.as_ref(), l.as_deref())),
+                    last_rgb_vis.as_ref().map(|(b, w, h, d, l)| (b.as_slice(), *w, *h, d.as_ref(), l.as_deref())),
+                    last_ir_vis.as_ref().map(|(b, w, h, d, l)| (b.as_slice(), *w, *h, d.as_ref(), l.as_deref())),
                 );
             }
 
-            if got_ir.is_some() || got_rgb.is_some() {
-                let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                if let Some((sc, h)) = got_ir {
-                    collected_ir.push((ts, h));
-                    if got_rgb.is_none() {
-                        println!("PROGRESS ir {}/{} score={:.3} engine={eng_name}", collected_ir.len(), target_ir, sc);
-                    }
+            if last_cap.elapsed() < Duration::from_millis(550) {
+                if ir_opt.is_none() {
+                    thread::sleep(Duration::from_millis(40));
                 }
-                if let Some((sc, h)) = got_rgb {
-                    collected_rgb.push((ts, h));
-                    if got_ir.is_none() {
-                        println!("PROGRESS rgb {}/{} score={:.3} engine={eng_name}", collected_rgb.len(), target_rgb, sc);
-                    }
-                }
-                if let (Some((ir_sc, _)), Some((rgb_sc, _))) = (got_ir, got_rgb) {
-                    println!(
-                        "PROGRESS ir+rgb IR={}/{}({:.3}) RGB={}/{}({:.3}) engine={eng_name}",
-                        collected_ir.len(), target_ir, ir_sc,
-                        collected_rgb.len(), target_rgb, rgb_sc
-                    );
-                }
-                last_cap = Instant::now();
-            } else if ir_opt.is_none() {
-                thread::sleep(Duration::from_millis(30));
+                continue;
             }
+
+            // Require both sensors when both are available; otherwise accept whichever sensor exists.
+            let ready = match (ir_opt.is_some(), rgb_opt.is_some()) {
+                (true, true) => cur_ir_sample.is_some() && cur_rgb_sample.is_some(),
+                (true, false) => cur_ir_sample.is_some(),
+                (false, true) => cur_rgb_sample.is_some(),
+                (false, false) => false,
+            };
+            if !ready {
+                if ir_opt.is_none() {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                continue;
+            }
+
+            // Check pose alignment using RGB keypoints (or IR keypoints if RGB absent)
+            let kps = cur_rgb_sample
+                .as_ref()
+                .map(|(_, _, k)| k)
+                .or_else(|| cur_ir_sample.as_ref().map(|(_, _, k)| k))
+                .unwrap();
+            if !target_pose.matches(kps) {
+                continue;
+            }
+
+            // Anti-duplicate novelty check: reject frames that are too similar to already-enrolled poses
+            let ir_existing: Vec<BioHash> = collected_ir.iter().map(|(_, h)| *h).collect();
+            let rgb_existing: Vec<BioHash> = collected_rgb.iter().map(|(_, h)| *h).collect();
+            let ir_dup = cur_ir_sample
+                .as_ref()
+                .map(|(_, h, _)| !ir_existing.is_empty() && max_biohash_similarity(&ir_existing, h) > MAX_DUP_SIM)
+                .unwrap_or(true);
+            let rgb_dup = cur_rgb_sample
+                .as_ref()
+                .map(|(_, h, _)| !rgb_existing.is_empty() && max_biohash_similarity(&rgb_existing, h) > MAX_DUP_SIM)
+                .unwrap_or(true);
+            if stage > 0 && ir_dup && rgb_dup {
+                continue;
+            }
+
+            let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let ir_sc = cur_ir_sample.as_ref().map(|(s, _, _)| *s).unwrap_or(-1.0);
+            let rgb_sc = cur_rgb_sample.as_ref().map(|(s, _, _)| *s).unwrap_or(-1.0);
+            if let Some((_, h, _)) = cur_ir_sample {
+                collected_ir.push((ts, h));
+            }
+            if let Some((_, h, _)) = cur_rgb_sample {
+                collected_rgb.push((ts, h));
+            }
+            stage += 1;
+            last_cap = Instant::now();
+            println!(
+                "PROGRESS ir+rgb {stage}/{total} pose={} IR={:.3} RGB={:.3} engine={eng_name}",
+                target_pose.tag(),
+                ir_sc,
+                rgb_sc
+            );
         }
 
         if collected_ir.is_empty() && collected_rgb.is_empty() {
+            meta_history::clear_preview_frame();
             return Err("no IR or RGB face captured".to_string());
         }
         if !collected_ir.is_empty() {
@@ -1860,7 +1956,7 @@ fn main() {
                 std::process::exit(2);
             };
             let sensor = args.get(3).map(|s| s.as_str()).unwrap_or("both");
-            let count = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let count = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5);
             cli_enroll(&cfg, user, sensor, count)
         }
         "test" => {

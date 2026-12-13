@@ -599,24 +599,31 @@ mod app {
     }
 
     fn parse_enroll_progress(line: &str) -> Option<(f64, String)> {
+        let s = tr();
+        if let Some(rest) = line.strip_prefix("POSE ") {
+            let mut parts = rest.split_whitespace();
+            let frac_tok = parts.next()?;
+            let pose_tok = parts.next().unwrap_or("front");
+            let (cur, tot) = frac_tok.split_once('/')?;
+            let c: f64 = cur.parse().ok()?;
+            let t: f64 = tot.parse().ok()?;
+            let prompt = match pose_tok {
+                "left" => s.pose_left,
+                "right" => s.pose_right,
+                "up" => s.pose_up,
+                "down" => s.pose_down,
+                _ => s.pose_front,
+            };
+            return Some(((c / t.max(1.0)).max(0.05), format!("{} / {} · {prompt}", c as usize + 1, t as usize)));
+        }
         if !line.starts_with("PROGRESS ") {
             return None;
         }
-        // e.g. "PROGRESS ir+rgb IR=2/4(0.91) RGB=2/4(0.88) engine=npu_r50"
         for tok in line.split_whitespace() {
-            if let Some(frac) = tok.strip_prefix("IR=").or_else(|| {
-                if tok.contains('/') && tok.chars().next()?.is_ascii_digit() {
-                    Some(tok)
-                } else {
-                    None
-                }
-            }) {
-                let clean = frac.split('(').next().unwrap_or(frac);
-                if let Some((a, b)) = clean.split_once('/') {
-                    if let (Ok(cur), Ok(tot)) = (a.parse::<f64>(), b.parse::<f64>()) {
-                        if tot > 0.0 {
-                            return Some((cur / tot, format!("{cur:.0} / {tot:.0}")));
-                        }
+            if let Some((a, b)) = tok.split_once('/') {
+                if let (Ok(cur), Ok(tot)) = (a.parse::<f64>(), b.parse::<f64>()) {
+                    if tot > 0.0 {
+                        return Some((cur / tot, format!("{cur:.0} / {tot:.0}")));
                     }
                 }
             }
@@ -714,7 +721,7 @@ mod app {
         run_command_async(
             tr().act_enroll,
             "pkexec".to_string(),
-            vec![authd_bin().to_string(), "enroll".to_string(), user, "both".to_string(), "4".to_string()],
+            vec![authd_bin().to_string(), "enroll".to_string(), user, "both".to_string(), "5".to_string()],
             true,
         );
     }
