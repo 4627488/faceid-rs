@@ -496,6 +496,8 @@ mod app {
 
         unsafe {
             let win = adw_application_window_new(app);
+            let wt = cstr(s.app_title);
+            gtk_window_set_title(win, wt.as_ptr());
             gtk_window_set_default_size(win, 740, 820);
 
             let toolbar_view = adw_toolbar_view_new();

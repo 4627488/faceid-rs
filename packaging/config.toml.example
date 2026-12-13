@@ -55,6 +55,12 @@ attention_yaw_max = 0.36
 liveness_enabled = true
 liveness_min_prob = 0.45
 
+[daemon]
+# Auto-unload NPU/ONNX models after unlock or N seconds of inactivity (0 = keep loaded 24/7).
+# Pair with `faceid-lock-preload.service` so models preload the instant the lockscreen appears.
+idle_unload_secs = 60
+preload_on_startup = false
+
 [adaptive]
 enabled = true
 max_per_sensor = 8

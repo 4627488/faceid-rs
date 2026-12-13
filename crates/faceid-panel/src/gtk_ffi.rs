@@ -102,6 +102,7 @@ unsafe extern "C" {
     pub fn adw_view_switcher_set_policy(switcher: *mut GtkWidget, policy: c_int);
 
     // GTK 4
+    pub fn gtk_window_set_title(window: *mut GtkWindow, title: *const c_char);
     pub fn gtk_box_new(orientation: c_int, spacing: c_int) -> *mut GtkWidget;
     pub fn gtk_box_append(box_: *mut GtkWidget, child: *mut GtkWidget);
     pub fn gtk_widget_set_vexpand(widget: *mut GtkWidget, expand: c_int);

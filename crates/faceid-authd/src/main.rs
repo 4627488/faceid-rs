@@ -688,18 +688,47 @@ fn run_fingerprint_branch(
     }
 }
 
+struct EngineCache {
+    inner: Option<WarmEngines>,
+    last_used: Instant,
+}
+
+impl EngineCache {
+    fn new(initial: Option<WarmEngines>) -> Self {
+        Self {
+            inner: initial,
+            last_used: Instant::now(),
+        }
+    }
+
+    fn ensure_loaded(&mut self, cfg: &Config) -> Result<&mut WarmEngines, String> {
+        self.last_used = Instant::now();
+        if self.inner.is_none() {
+            let t0 = Instant::now();
+            let eng = WarmEngines::load(cfg)?;
+            let has_npu = eng.npu.is_some();
+            eprintln!(
+                "faceid-authd: loaded models in {:.2}s (npu_5layer={has_npu})",
+                t0.elapsed().as_secs_f64()
+            );
+            self.inner = Some(eng);
+        }
+        Ok(self.inner.as_mut().unwrap())
+    }
+
+    fn unload(&mut self, reason: &str) {
+        if self.inner.take().is_some() {
+            eprintln!("faceid-authd: unloaded NPU/ONNX models ({reason})");
+        }
+    }
+}
+
 fn run_oneshot_socket_daemon(cfg: Config) {
     let dup_fd = unsafe { dup(0) };
     if dup_fd < 0 {
         std::process::exit(1);
     }
-    let engines = match WarmEngines::load(&cfg) {
-        Ok(e) => Arc::new(Mutex::new(e)),
-        Err(e) => {
-            eprintln!("faceid-authd: failed to load models: {e}");
-            std::process::exit(1);
-        }
-    };
+    let engines = Arc::new(Mutex::new(EngineCache::new(None)));
     let mut stream = unsafe { UnixStream::from_raw_fd(dup_fd) };
     let ok = handle_socket_client(
         &cfg,
@@ -712,16 +741,39 @@ fn run_oneshot_socket_daemon(cfg: Config) {
 }
 
 /// Persistent socket-activated daemon (`Accept=no`, `LISTEN_FDS=1` on fd 3).
-/// Keeps Intel NPU models (ResNet50 + 2d106det + MiniFASNetV2) permanently warm in RAM/NPU.
+/// Supports on-lock `PRELOAD`, on-unlock `UNLOAD`, and idle auto-unload to minimize RAM/NPU usage.
 fn run_persistent_daemon(cfg: Config) -> Result<(), String> {
-    let t0 = Instant::now();
-    let engines = Arc::new(Mutex::new(WarmEngines::load(&cfg)?));
-    let has_npu = engines.lock().unwrap().npu.is_some();
-    eprintln!(
-        "faceid-authd: persistent daemon ready in {:.2}s (npu_5layer={})",
-        t0.elapsed().as_secs_f64(),
-        has_npu
-    );
+    let initial = if cfg.preload_on_startup {
+        let t0 = Instant::now();
+        let eng = WarmEngines::load(&cfg)?;
+        eprintln!(
+            "faceid-authd: preloaded on startup in {:.2}s (npu_5layer={})",
+            t0.elapsed().as_secs_f64(),
+            eng.npu.is_some()
+        );
+        Some(eng)
+    } else {
+        eprintln!(
+            "faceid-authd: persistent daemon ready (on-lock preload mode, idle_unload={}s)",
+            cfg.idle_unload_secs
+        );
+        None
+    };
+
+    let engines = Arc::new(Mutex::new(EngineCache::new(initial)));
+
+    if cfg.idle_unload_secs > 0 {
+        let eng_reaper = Arc::clone(&engines);
+        let idle_limit = Duration::from_secs(cfg.idle_unload_secs);
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(10));
+            if let Ok(mut guard) = eng_reaper.try_lock() {
+                if guard.inner.is_some() && guard.last_used.elapsed() >= idle_limit {
+                    guard.unload("idle timeout");
+                }
+            }
+        });
+    }
 
     let listener = if std::env::var("LISTEN_FDS")
         .ok()
@@ -754,7 +806,7 @@ fn run_persistent_daemon(cfg: Config) -> Result<(), String> {
 
 fn handle_socket_client(
     cfg: &Config,
-    engines: &Arc<Mutex<WarmEngines>>,
+    engines: &Arc<Mutex<EngineCache>>,
     mut stream: UnixStream,
 ) -> bool {
     let fd = stream.as_raw_fd();
@@ -785,6 +837,23 @@ fn handle_socket_client(
         Ok(s) => s.trim(),
         Err(_) => return false,
     };
+
+    if line == "PRELOAD" {
+        let mut cache = engines.lock().unwrap();
+        return match cache.ensure_loaded(cfg) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("faceid-authd: preload failed: {e}");
+                false
+            }
+        };
+    }
+    if line == "UNLOAD" {
+        let mut cache = engines.lock().unwrap();
+        cache.unload("client request");
+        return true;
+    }
+
     let (face_only, username) = match line.split_once(' ') {
         Some(("FACEv2", u)) => (true, u.to_string()),
         Some(("AUTHv2", u)) => (false, u.to_string()),
@@ -834,9 +903,15 @@ fn handle_socket_client(
             let Ok(_lock) = acquire_camera_lock(&cfg_face.lock_path) else {
                 return;
             };
-            let mut eng = eng_face.lock().unwrap();
-            match verify_user(&cfg_face, &mut eng, vault.as_ref(), &user_face, &mut bank, true, &s)
-            {
+            let mut cache = eng_face.lock().unwrap();
+            let eng = match cache.ensure_loaded(&cfg_face) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("faceid-authd: model load failed: {e}");
+                    return;
+                }
+            };
+            match verify_user(&cfg_face, eng, vault.as_ref(), &user_face, &mut bank, true, &s) {
                 Ok(out) if out.passed => {
                     let mut guard = w.lock().unwrap();
                     if guard.is_none() {
@@ -855,6 +930,7 @@ fn handle_socket_client(
                 }
                 Err(e) => eprintln!("faceid-authd: face error: {e}"),
             }
+            cache.last_used = Instant::now();
         })
     };
 
@@ -886,6 +962,11 @@ fn handle_socket_client(
     let ok = method.is_some() && still_connected(fd);
     if ok {
         eprintln!("faceid-authd: UNLOCKED {username} via {}", method.unwrap());
+        if cfg.idle_unload_secs > 0 {
+            if let Ok(mut cache) = engines.lock() {
+                cache.unload("unlocked");
+            }
+        }
     } else {
         eprintln!("faceid-authd: ENDED without match for {username}");
     }
@@ -1449,10 +1530,136 @@ fn cli_models(cfg: &Config, cfg_path: &str, args: &[String]) -> Result<(), Strin
     }
 }
 
+fn send_socket_cmd(socket_path: &str, cmd: &str) -> Result<(), String> {
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|e| format!("failed to connect to {socket_path}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream
+        .write_all(cmd.as_bytes())
+        .map_err(|e| format!("write failed: {e}"))?;
+    let _ = stream.flush();
+    let mut resp = [0u8; 32];
+    let n = stream.read(&mut resp).unwrap_or(0);
+    let reply = std::str::from_utf8(&resp[..n]).unwrap_or("").trim();
+    if reply == "OK" {
+        Ok(())
+    } else {
+        Err(format!("daemon replied '{reply}'"))
+    }
+}
+
+/// Desktop-agnostic lockscreen watcher: listens to systemd-logind (`Lock`/`Unlock`/`LockedHint`/
+/// `PrepareForSleep`) and freedesktop `ScreenSaver` (`ActiveChanged`), preloading NPU models
+/// the instant the lockscreen appears and unloading them on unlock.
+fn cli_watch_lock(cfg: &Config) -> Result<(), String> {
+    let sock_sys = cfg.socket_path.clone();
+    let t_sys = thread::spawn(move || {
+        let mut child = match Command::new("/usr/bin/dbus-monitor")
+            .args([
+                "--system",
+                "type='signal',interface='org.freedesktop.login1.Session'",
+                "type='signal',interface='org.freedesktop.DBus.Properties',arg0='org.freedesktop.login1.Session'",
+                "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("watch-lock: failed to spawn system dbus-monitor: {e}");
+                return;
+            }
+        };
+        let Some(stdout) = child.stdout.take() else { return };
+        let mut pending: Option<&'static str> = None;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let l = line.trim();
+            if l.contains("member=Lock") && l.contains("org.freedesktop.login1.Session") {
+                eprintln!("watch-lock: login1 Lock -> PRELOAD");
+                let _ = send_socket_cmd(&sock_sys, "PRELOAD\n");
+                pending = None;
+            } else if l.contains("member=Unlock") && l.contains("org.freedesktop.login1.Session") {
+                eprintln!("watch-lock: login1 Unlock -> UNLOAD");
+                let _ = send_socket_cmd(&sock_sys, "UNLOAD\n");
+                pending = None;
+            } else if l.contains("member=PrepareForSleep") {
+                pending = Some("sleep");
+            } else if l.contains("\"LockedHint\"") {
+                pending = Some("locked_hint");
+            } else if let Some(kind) = pending {
+                if l.contains("boolean true") {
+                    if kind == "locked_hint" {
+                        eprintln!("watch-lock: LockedHint=true -> PRELOAD");
+                        let _ = send_socket_cmd(&sock_sys, "PRELOAD\n");
+                    }
+                    pending = None;
+                } else if l.contains("boolean false") {
+                    if kind == "sleep" {
+                        eprintln!("watch-lock: resume from sleep -> PRELOAD");
+                        let _ = send_socket_cmd(&sock_sys, "PRELOAD\n");
+                    } else if kind == "locked_hint" {
+                        eprintln!("watch-lock: LockedHint=false -> UNLOAD");
+                        let _ = send_socket_cmd(&sock_sys, "UNLOAD\n");
+                    }
+                    pending = None;
+                }
+            }
+        }
+        let _ = child.wait();
+    });
+
+    let sock_sess = cfg.socket_path.clone();
+    let t_sess = thread::spawn(move || {
+        let mut child = match Command::new("/usr/bin/dbus-monitor")
+            .args([
+                "--session",
+                "type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let Some(stdout) = child.stdout.take() else { return };
+        let mut expect_bool = false;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let l = line.trim();
+            if l.contains("member=ActiveChanged") {
+                expect_bool = true;
+            } else if expect_bool {
+                if l.contains("boolean true") {
+                    eprintln!("watch-lock: ScreenSaver active -> PRELOAD");
+                    let _ = send_socket_cmd(&sock_sess, "PRELOAD\n");
+                    expect_bool = false;
+                } else if l.contains("boolean false") {
+                    eprintln!("watch-lock: ScreenSaver inactive -> UNLOAD");
+                    let _ = send_socket_cmd(&sock_sess, "UNLOAD\n");
+                    expect_bool = false;
+                }
+            }
+        }
+        let _ = child.wait();
+    });
+
+    eprintln!("faceid-authd: watch-lock active (listening to login1 + ScreenSaver)");
+    let _ = t_sys.join();
+    let _ = t_sess.join();
+    Ok(())
+}
+
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  faceid-authd serve                    (persistent systemd socket daemon, Accept=no)");
     eprintln!("  faceid-authd                          (one-shot systemd socket daemon, Accept=yes)");
+    eprintln!("  faceid-authd preload                  (pre-warm NPU/ONNX models in daemon now)");
+    eprintln!("  faceid-authd unload                   (free NPU/ONNX models in daemon now)");
+    eprintln!("  faceid-authd watch-lock               (auto-preload on lockscreen, unload on unlock)");
     eprintln!("  faceid-authd detect                   (probe IR/RGB/NPU/TPM2 hardware)");
     eprintln!("  faceid-authd probe                    (live NPU Attention + MiniFASNetV2 probe)");
     eprintln!("  faceid-authd models <list|download|download-selected|apply>");
@@ -1474,6 +1681,9 @@ fn main() {
 
     let res = match args[1].as_str() {
         "serve" | "--serve-loop" => run_persistent_daemon(cfg),
+        "preload" => send_socket_cmd(&cfg.socket_path, "PRELOAD\n").map(|()| println!("PRELOADED")),
+        "unload" => send_socket_cmd(&cfg.socket_path, "UNLOAD\n").map(|()| println!("UNLOADED")),
+        "watch-lock" => cli_watch_lock(&cfg),
         "detect" => {
             cli_detect();
             Ok(())

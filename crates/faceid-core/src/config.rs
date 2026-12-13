@@ -82,6 +82,9 @@ pub struct Config {
     pub recognizer_model: String,
     pub attention_model: String,
     pub liveness_model: String,
+
+    pub idle_unload_secs: u64,
+    pub preload_on_startup: bool,
 }
 
 impl Default for Config {
@@ -131,6 +134,9 @@ impl Default for Config {
             recognizer_model: "w600k_r50.onnx".to_string(),
             attention_model: "2d106det.onnx".to_string(),
             liveness_model: "minifasnet_v2.onnx".to_string(),
+
+            idle_unload_secs: 60,
+            preload_on_startup: false,
         }
     }
 }
@@ -292,6 +298,13 @@ impl Config {
             "models.recognizer" => self.recognizer_model = val.to_string(),
             "models.attention" => self.attention_model = val.to_string(),
             "models.liveness" => self.liveness_model = val.to_string(),
+
+            "daemon.idle_unload_secs" => {
+                if let Ok(x) = val.parse() { self.idle_unload_secs = x; }
+            }
+            "daemon.preload_on_startup" => {
+                if let Ok(x) = val.parse() { self.preload_on_startup = x; }
+            }
             _ => {}
         }
     }
