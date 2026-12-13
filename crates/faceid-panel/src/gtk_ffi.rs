@@ -24,6 +24,7 @@ pub const GTK_WRAP_WORD_CHAR: c_int = 3;
 pub const GTK_ORIENTATION_HORIZONTAL: c_int = 0;
 pub const GTK_ORIENTATION_VERTICAL: c_int = 1;
 pub const GTK_SELECTION_NONE: c_int = 0;
+pub const GTK_CONTENT_FIT_CONTAIN: c_int = 1;
 pub const ADW_VIEW_SWITCHER_POLICY_WIDE: c_int = 1;
 pub const GDK_MEMORY_R8G8B8: c_int = 7;
 
@@ -134,6 +135,9 @@ unsafe extern "C" {
     pub fn gtk_picture_new() -> *mut GtkWidget;
     pub fn gtk_picture_set_paintable(picture: *mut GtkWidget, paintable: *mut c_void);
     pub fn gtk_picture_set_can_shrink(picture: *mut GtkWidget, can_shrink: c_int);
+    pub fn gtk_picture_set_content_fit(picture: *mut GtkWidget, content_fit: c_int);
+    pub fn gtk_widget_set_visible(widget: *mut GtkWidget, visible: c_int);
+    pub fn gtk_widget_set_halign(widget: *mut GtkWidget, align: c_int);
     pub fn gtk_progress_bar_new() -> *mut GtkWidget;
     pub fn gtk_progress_bar_set_fraction(pbar: *mut GtkWidget, fraction: f64);
     pub fn gtk_progress_bar_set_text(pbar: *mut GtkWidget, text: *const c_char);

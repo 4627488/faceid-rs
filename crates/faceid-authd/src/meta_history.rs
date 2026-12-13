@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use faceid_core::profile::ProfileBank;
 use faceid_onnx::FaceDetection;
 
-pub const PREVIEW_W: usize = 640;
-pub const PREVIEW_H: usize = 240;
+pub const PREVIEW_W: usize = 720;
+pub const PREVIEW_H: usize = 270;
 pub const PREVIEW_PATH: &str = "/run/faceid-rs/preview.rgb";
 
 fn now_unix_secs() -> u64 {
@@ -119,34 +119,49 @@ pub fn clear_history(vault_dir: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Composite a 640x240 RGB24 live preview: left 320x240 = RGB camera, right 320x240 = IR camera,
-/// with green face bounding box and 5 alignment keypoints drawn on each detected face.
+/// Composite a 720x270 RGB24 live preview: left 354x270 = RGB camera, right 354x270 = IR camera
+/// with a 12px dark gap, aspect-preserving center-crop + bilinear scaling (ZERO stretching),
+/// and Face ID style L-shaped corner brackets around detected faces.
 pub fn write_preview_frame(
     rgb_frame: Option<(&[u8], usize, usize, Option<&FaceDetection>)>,
     ir_frame: Option<(&[u8], usize, usize, Option<&FaceDetection>)>,
 ) {
-    let half_w = PREVIEW_W / 2;
-    let mut canvas = vec![24u8; PREVIEW_W * PREVIEW_H * 3];
+    let gap = 12usize;
+    let panel_w = (PREVIEW_W - gap) / 2;
+    let right_x0 = panel_w + gap;
+    let mut canvas = vec![20u8; PREVIEW_W * PREVIEW_H * 3];
 
     if let Some((buf, sw, sh, det)) = rgb_frame {
-        blit_scaled(&mut canvas, PREVIEW_W, 0, half_w, PREVIEW_H, buf, sw, sh);
+        let crop = blit_cover_bilinear(&mut canvas, PREVIEW_W, 0, panel_w, PREVIEW_H, buf, sw, sh);
         if let Some(d) = det {
-            draw_detection(&mut canvas, PREVIEW_W, PREVIEW_H, 0, half_w, PREVIEW_H, sw, sh, d, [50, 225, 110]);
+            draw_corner_brackets(
+                &mut canvas,
+                PREVIEW_W,
+                PREVIEW_H,
+                0,
+                panel_w,
+                PREVIEW_H,
+                crop,
+                d,
+                [52, 211, 153], // emerald
+            );
         }
     }
     if let Some((buf, sw, sh, det)) = ir_frame {
-        blit_scaled(&mut canvas, PREVIEW_W, half_w, half_w, PREVIEW_H, buf, sw, sh);
+        let crop = blit_cover_bilinear(&mut canvas, PREVIEW_W, right_x0, panel_w, PREVIEW_H, buf, sw, sh);
         if let Some(d) = det {
-            draw_detection(&mut canvas, PREVIEW_W, PREVIEW_H, half_w, half_w, PREVIEW_H, sw, sh, d, [90, 200, 255]);
+            draw_corner_brackets(
+                &mut canvas,
+                PREVIEW_W,
+                PREVIEW_H,
+                right_x0,
+                panel_w,
+                PREVIEW_H,
+                crop,
+                d,
+                [56, 189, 248], // sky cyan
+            );
         }
-    }
-
-    // Thin center divider
-    for y in 0..PREVIEW_H {
-        let idx = (y * PREVIEW_W + half_w) * 3;
-        canvas[idx] = 60;
-        canvas[idx + 1] = 64;
-        canvas[idx + 2] = 72;
     }
 
     if let Some(parent) = Path::new(PREVIEW_PATH).parent() {
@@ -165,8 +180,17 @@ pub fn clear_preview_frame() {
     let _ = fs::remove_file(PREVIEW_PATH);
 }
 
+#[derive(Clone, Copy)]
+struct CropRect {
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Aspect-preserving center-crop ("cover") + bilinear interpolation. Never stretches the image.
 #[allow(clippy::too_many_arguments)]
-fn blit_scaled(
+fn blit_cover_bilinear(
     dst: &mut [u8],
     dst_stride: usize,
     dst_x0: usize,
@@ -175,47 +199,90 @@ fn blit_scaled(
     src: &[u8],
     sw: usize,
     sh: usize,
-) {
-    if sw == 0 || sh == 0 || src.len() < sw * sh * 3 {
-        return;
+) -> CropRect {
+    if sw < 2 || sh < 2 || dw == 0 || dh == 0 || src.len() < sw * sh * 3 {
+        return CropRect { x0: 0.0, y0: 0.0, w: sw as f32, h: sh as f32 };
     }
+    let src_aspect = sw as f32 / sh as f32;
+    let dst_aspect = dw as f32 / dh as f32;
+    let (cw, ch, cx0, cy0) = if src_aspect > dst_aspect {
+        let cw = sh as f32 * dst_aspect;
+        (cw, sh as f32, (sw as f32 - cw) * 0.5, 0.0)
+    } else {
+        let ch = sw as f32 / dst_aspect;
+        (sw as f32, ch, 0.0, (sh as f32 - ch) * 0.5)
+    };
+
+    let max_x = (sw - 2) as f32;
+    let max_y = (sh - 2) as f32;
+
     for y in 0..dh {
-        let sy = (y * sh) / dh;
-        let srow = sy * sw * 3;
+        let fy = (cy0 + ((y as f32 + 0.5) / dh as f32) * ch - 0.5).clamp(0.0, max_y);
+        let y0 = fy.floor() as usize;
+        let wy = fy - y0 as f32;
+        let wy0 = 1.0 - wy;
         let drow = (y * dst_stride + dst_x0) * 3;
         for x in 0..dw {
-            let sx = (x * sw) / dw;
-            let si = srow + sx * 3;
+            let fx = (cx0 + ((x as f32 + 0.5) / dw as f32) * cw - 0.5).clamp(0.0, max_x);
+            let x0 = fx.floor() as usize;
+            let wx = fx - x0 as f32;
+            let wx0 = 1.0 - wx;
+
+            let i00 = (y0 * sw + x0) * 3;
+            let i01 = i00 + 3;
+            let i10 = ((y0 + 1) * sw + x0) * 3;
+            let i11 = i10 + 3;
             let di = drow + x * 3;
-            dst[di] = src[si];
-            dst[di + 1] = src[si + 1];
-            dst[di + 2] = src[si + 2];
+
+            for c in 0..3 {
+                let top = src[i00 + c] as f32 * wx0 + src[i01 + c] as f32 * wx;
+                let bot = src[i10 + c] as f32 * wx0 + src[i11 + c] as f32 * wx;
+                dst[di + c] = (top * wy0 + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
+
+    CropRect { x0: cx0, y0: cy0, w: cw, h: ch }
 }
 
+/// Draw clean Face ID style L-shaped corner brackets using the exact center-crop transform.
 #[allow(clippy::too_many_arguments)]
-fn draw_detection(
+fn draw_corner_brackets(
     dst: &mut [u8],
     dst_w: usize,
     dst_h: usize,
     x_off: usize,
     panel_w: usize,
     panel_h: usize,
-    sw: usize,
-    sh: usize,
+    crop: CropRect,
     det: &FaceDetection,
     color: [u8; 3],
 ) {
-    if sw == 0 || sh == 0 {
+    if crop.w <= 1.0 || crop.h <= 1.0 {
         return;
     }
-    let sx = panel_w as f32 / sw as f32;
-    let sy = panel_h as f32 / sh as f32;
-    let x1 = ((det.x1 * sx) as isize).clamp(0, panel_w as isize - 1) as usize + x_off;
-    let y1 = ((det.y1 * sy) as isize).clamp(0, panel_h as isize - 1) as usize;
-    let x2 = ((det.x2 * sx) as isize).clamp(0, panel_w as isize - 1) as usize + x_off;
-    let y2 = ((det.y2 * sy) as isize).clamp(0, panel_h as isize - 1) as usize;
+    let map_x = |sx: f32| -> usize {
+        (((sx - crop.x0) / crop.w) * panel_w as f32)
+            .round()
+            .clamp(0.0, (panel_w - 1) as f32) as usize
+            + x_off
+    };
+    let map_y = |sy: f32| -> usize {
+        (((sy - crop.y0) / crop.h) * panel_h as f32)
+            .round()
+            .clamp(0.0, (panel_h - 1) as f32) as usize
+    };
+
+    let x1 = map_x(det.x1);
+    let y1 = map_y(det.y1);
+    let x2 = map_x(det.x2);
+    let y2 = map_y(det.y2);
+    if x2 <= x1 + 8 || y2 <= y1 + 8 {
+        return;
+    }
+
+    let corner = ((x2 - x1).min(y2 - y1) / 5).clamp(10, 26);
+    let thick = 3usize;
 
     let set_px = |buf: &mut [u8], px: usize, py: usize| {
         if px < dst_w && py < dst_h {
@@ -226,26 +293,21 @@ fn draw_detection(
         }
     };
 
-    for t in 0..2 {
-        for x in x1..=x2 {
-            set_px(dst, x, y1.saturating_add(t));
-            set_px(dst, x, y2.saturating_sub(t));
+    for t in 0..thick {
+        // Top-left & top-right horizontal
+        for dx in 0..corner {
+            set_px(dst, x1 + dx, y1 + t);
+            set_px(dst, x2.saturating_sub(dx), y1 + t);
+            // Bottom-left & bottom-right horizontal
+            set_px(dst, x1 + dx, y2.saturating_sub(t));
+            set_px(dst, x2.saturating_sub(dx), y2.saturating_sub(t));
         }
-        for y in y1..=y2 {
-            set_px(dst, x1.saturating_add(t), y);
-            set_px(dst, x2.saturating_sub(t), y);
-        }
-    }
-
-    for &(kx, ky) in &det.kps {
-        let cx = ((kx * sx) as isize).clamp(0, panel_w as isize - 1) as usize + x_off;
-        let cy = ((ky * sy) as isize).clamp(0, panel_h as isize - 1) as usize;
-        for dy in -1isize..=1 {
-            for dx in -1isize..=1 {
-                let px = (cx as isize + dx).max(0) as usize;
-                let py = (cy as isize + dy).max(0) as usize;
-                set_px(dst, px, py);
-            }
+        // Vertical legs
+        for dy in 0..corner {
+            set_px(dst, x1 + t, y1 + dy);
+            set_px(dst, x2.saturating_sub(t), y1 + dy);
+            set_px(dst, x1 + t, y2.saturating_sub(dy));
+            set_px(dst, x2.saturating_sub(t), y2.saturating_sub(dy));
         }
     }
 }

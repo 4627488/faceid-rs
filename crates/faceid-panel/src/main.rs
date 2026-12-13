@@ -37,8 +37,8 @@ mod app {
     use crate::gtk_ffi::*;
     use crate::i18n::{read_saved_lang_pref, save_lang_pref, tr};
 
-    const PREVIEW_W: i32 = 640;
-    const PREVIEW_H: i32 = 240;
+    const PREVIEW_W: i32 = 720;
+    const PREVIEW_H: i32 = 270;
     const PREVIEW_BYTES: usize = (PREVIEW_W as usize) * (PREVIEW_H as usize) * 3;
     const PREVIEW_PATH: &str = "/run/faceid-rs/preview.rgb";
 
@@ -288,43 +288,6 @@ mod app {
         slice.iter().position(|&x| x == val).unwrap_or(0) as c_uint
     }
 
-    fn make_placeholder_rgb() -> Vec<u8> {
-        let mut buf = vec![26u8; PREVIEW_BYTES];
-        let w = PREVIEW_W as usize;
-        let h = PREVIEW_H as usize;
-        let half = w / 2;
-        // Subtle gradient + center divider + target oval guides on both panels
-        for y in 0..h {
-            for x in 0..w {
-                let idx = (y * w + x) * 3;
-                let base = 24u8 + ((y * 12) / h) as u8;
-                buf[idx] = base;
-                buf[idx + 1] = base + 2;
-                buf[idx + 2] = base + 6;
-            }
-            let mid = (y * w + half) * 3;
-            buf[mid] = 56;
-            buf[mid + 1] = 62;
-            buf[mid + 2] = 74;
-        }
-        // Subtle face guide oval on left (RGB) and right (IR)
-        for &(cx, color) in &[(half / 2, [60u8, 160, 100]), (half + half / 2, [70u8, 145, 190])] {
-            let cy = h / 2;
-            for deg in 0..360 {
-                let rad = (deg as f64).to_radians();
-                let px = (cx as f64 + 54.0 * rad.cos()).round() as usize;
-                let py = (cy as f64 + 72.0 * rad.sin()).round() as usize;
-                if px < w && py < h {
-                    let i = (py * w + px) * 3;
-                    buf[i] = color[0];
-                    buf[i + 1] = color[1];
-                    buf[i + 2] = color[2];
-                }
-            }
-        }
-        buf
-    }
-
     unsafe fn set_picture_rgb(picture: *mut GtkWidget, rgb: &[u8]) {
         if rgb.len() != PREVIEW_BYTES {
             return;
@@ -350,15 +313,19 @@ mod app {
             let Some(ui) = borrow.as_mut() else { return };
             if let Ok(buf) = std::fs::read(PREVIEW_PATH) {
                 if buf.len() == PREVIEW_BYTES {
-                    unsafe { set_picture_rgb(ui.picture, &buf) };
-                    ui.preview_active = true;
+                    unsafe {
+                        set_picture_rgb(ui.picture, &buf);
+                        if !ui.preview_active {
+                            gtk_widget_set_visible(ui.picture, 1);
+                            ui.preview_active = true;
+                        }
+                    }
                     return;
                 }
             }
             if ui.preview_active {
                 ui.preview_active = false;
-                let ph = make_placeholder_rgb();
-                unsafe { set_picture_rgb(ui.picture, &ph) };
+                unsafe { gtk_widget_set_visible(ui.picture, 0) };
             }
         });
         1 // G_SOURCE_CONTINUE
@@ -1039,12 +1006,13 @@ mod app {
 
             let picture = gtk_picture_new();
             gtk_picture_set_can_shrink(picture, 1);
-            gtk_widget_set_size_request(picture, 600, 225);
+            gtk_picture_set_content_fit(picture, GTK_CONTENT_FIT_CONTAIN);
+            gtk_widget_set_halign(picture, GTK_ALIGN_CENTER);
+            gtk_widget_set_size_request(picture, 680, 255);
             gtk_widget_set_margin_top(picture, 12);
             gtk_widget_set_margin_start(picture, 12);
             gtk_widget_set_margin_end(picture, 12);
-            let ph = make_placeholder_rgb();
-            set_picture_rgb(picture, &ph);
+            gtk_widget_set_visible(picture, 0);
             gtk_box_append(preview_card, picture);
 
             let progress_bar = gtk_progress_bar_new();
@@ -1052,6 +1020,7 @@ mod app {
             gtk_progress_bar_set_fraction(progress_bar, 0.0);
             let idle_txt = cstr(s.preview_idle_hint);
             gtk_progress_bar_set_text(progress_bar, idle_txt.as_ptr());
+            gtk_widget_set_margin_top(progress_bar, 12);
             gtk_widget_set_margin_start(progress_bar, 14);
             gtk_widget_set_margin_end(progress_bar, 14);
             gtk_box_append(preview_card, progress_bar);
