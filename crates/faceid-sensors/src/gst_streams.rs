@@ -28,7 +28,10 @@ impl LiveRgbStream {
     pub fn start_libcamera(camera_name: &str) -> Result<Self, String> {
         let mut args: Vec<String> = vec!["-q".into(), "libcamerasrc".into()];
         if !camera_name.is_empty() {
-            args.push(format!("camera-name={camera_name}"));
+            // gst-launch-1.0 unescapes `\` in property values, so `\_SB_...` must be passed as `\\_SB_...`.
+            let normalized = camera_name.replace("\\\\", "\\");
+            let escaped = normalized.replace('\\', "\\\\");
+            args.push(format!("camera-name={escaped}"));
         }
         args.extend([
             "!".into(),
@@ -138,7 +141,10 @@ impl LiveRgbStream {
                     latest,
                 });
             }
-            thread::sleep(Duration::from_millis(35));
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
         }
 
         stop.store(true, Ordering::Release);

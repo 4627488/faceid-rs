@@ -691,6 +691,7 @@ fn run_fingerprint_branch(
 struct EngineCache {
     inner: Option<WarmEngines>,
     last_used: Instant,
+    pinned_by_lock: bool,
 }
 
 impl EngineCache {
@@ -698,6 +699,7 @@ impl EngineCache {
         Self {
             inner: initial,
             last_used: Instant::now(),
+            pinned_by_lock: false,
         }
     }
 
@@ -717,6 +719,7 @@ impl EngineCache {
     }
 
     fn unload(&mut self, reason: &str) {
+        self.pinned_by_lock = false;
         if self.inner.take().is_some() {
             eprintln!("faceid-authd: unloaded NPU/ONNX models ({reason})");
         }
@@ -768,7 +771,10 @@ fn run_persistent_daemon(cfg: Config) -> Result<(), String> {
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(10));
             if let Ok(mut guard) = eng_reaper.try_lock() {
-                if guard.inner.is_some() && guard.last_used.elapsed() >= idle_limit {
+                if guard.inner.is_some()
+                    && !guard.pinned_by_lock
+                    && guard.last_used.elapsed() >= idle_limit
+                {
                     guard.unload("idle timeout");
                 }
             }
@@ -840,9 +846,11 @@ fn handle_socket_client(
 
     if line == "PRELOAD" {
         let mut cache = engines.lock().unwrap();
+        cache.pinned_by_lock = true;
         return match cache.ensure_loaded(cfg) {
             Ok(_) => true,
             Err(e) => {
+                cache.pinned_by_lock = false;
                 eprintln!("faceid-authd: preload failed: {e}");
                 false
             }
