@@ -989,6 +989,9 @@ fn cli_detect() {
     println!("OpenVINO NPU compiled:   {}", if has_compiled_npu_support() { "YES" } else { "NO" });
     println!("Intel IPU6 HM1092 IR:    {}", if r.has_hm1092_ipu { "DETECTED" } else { "not found" });
     println!("DIOO5644 IR Emitter:     {}", if r.has_dio5644_emitter { "DETECTED" } else { "not found" });
+    for (dev, unit) in &r.msxu_ir_devices {
+        println!("UVC MSXU IR Emitter:     DETECTED ({dev}, unit={unit})");
+    }
     println!("V4L2 devices:");
     for (dev, name) in &r.v4l2_devices {
         println!("  {dev}: {name}");

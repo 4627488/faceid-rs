@@ -16,7 +16,7 @@ A modern, memory-safe, privacy-preserving successor to Python/dlib face unlock t
 - **On-Lock Preload & Auto-Unload (`faceid-authd watch-lock`)**: Keeps 0 MB of NPU/ONNX weights in RAM during normal desktop use; the instant the lockscreen appears (via `systemd-logind` `Lock` / `LockedHint` / `PrepareForSleep` or `ScreenSaver`), models preload in ~0.58s and automatically unload after unlock or idle timeout.
 - **Cross-Desktop Pure-Rust Control Panel & Setup Wizard (`faceid-panel`)**: Native GTK4 + Libadwaita GUI with i18n (`en`, `zh_CN`, `zh_TW`) and built-in model switcher/downloader (zero Python, zero Qt/KDE lock-in) — works seamlessly on **Hyprland, Sway, GNOME, KDE Plasma, XFCE, and DankMaterialShell**.
 - **Windows Hello-Like Dark-Room Fallback & Anti-Drift Adaptive Learning**: Allows high-confidence active-IR unlock in dark rooms (`RGB mean < 18.0`), and learns new lighting/glasses only during verified simultaneous IR+RGB unlocks anchored to immutable enrollment templates.
-- **Pluggable Hardware Backends**: Standard **UVC V4L2** IR & RGB cameras, plus **Intel IPU6 / MIPI** (`libcamera` RGB + Himax HM1092 10-bit RAW IR) and companion eye-safe IR illuminator driver [dio5644-ir-dkms](https://github.com/4627488/dio5644-ir-dkms).
+- **Pluggable Hardware Backends**: Standard **UVC V4L2** IR & RGB cameras (including native **Microsoft UVC 1.5 `MSXU_CONTROL_FACE_AUTHENTICATION`** alternating-frame IR illumination — zero external tools or out-of-tree kernel modules needed), plus **Intel IPU6 / MIPI** (`libcamera` RGB + Himax HM1092 10-bit RAW IR) and companion eye-safe IR illuminator driver [dio5644-ir-dkms](https://github.com/4627488/dio5644-ir-dkms).
 
 ## Architecture
 
