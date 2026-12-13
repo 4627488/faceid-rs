@@ -1063,12 +1063,13 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
             && Instant::now() < deadline
         {
             let mut got_ir = None;
-            let mut preview_ir: Option<(Vec<u8>, usize, usize, Option<FaceDetection>)> = None;
+            let mut preview_ir: Option<(Vec<u8>, usize, usize, Option<FaceDetection>, Option<Vec<(f32, f32)>>)> = None;
             if let Some(ref mut ir) = ir_opt {
                 ir.trigger_emitter_if_ready();
                 if let Some(frame) = ir.read_frame(300) {
                     let lit = !ir.has_active_emitter() || frame.metric >= ir.min_illuminated_span();
                     let mut ir_det_opt = None;
+                    let mut ir_lmk_opt = None;
                     if lit && collected_ir.len() < target_ir && last_cap.elapsed() >= Duration::from_millis(350) {
                         if let Some((det, _, mut emb)) = engines.detect_and_encode_best(
                             &frame.rgb,
@@ -1078,21 +1079,32 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                         )? {
                             let hash = compute_biohash(&emb, &bank.salt);
                             zeroize_f32(&mut emb);
+                            if let Some(ref mut npu) = engines.npu {
+                                ir_lmk_opt = npu
+                                    .landmarks_106(
+                                        &frame.rgb,
+                                        frame.width,
+                                        frame.height,
+                                        [det.x1, det.y1, det.x2, det.y2],
+                                    )
+                                    .ok();
+                            }
                             ir_det_opt = Some(det.clone());
                             got_ir = Some((det.score, hash));
                         }
                     }
                     if lit {
-                        preview_ir = Some((frame.rgb, frame.width, frame.height, ir_det_opt));
+                        preview_ir = Some((frame.rgb, frame.width, frame.height, ir_det_opt, ir_lmk_opt));
                     }
                 }
             }
 
             let mut got_rgb = None;
-            let mut preview_rgb: Option<(Vec<u8>, usize, usize, Option<FaceDetection>)> = None;
+            let mut preview_rgb: Option<(Vec<u8>, usize, usize, Option<FaceDetection>, Option<Vec<(f32, f32)>>)> = None;
             if let Some(ref rgb) = rgb_opt {
                 if let Some(frame) = rgb.latest_frame() {
                     let mut rgb_det_opt = None;
+                    let mut rgb_lmk_opt = None;
                     if collected_rgb.len() < target_rgb && last_cap.elapsed() >= Duration::from_millis(350) {
                         let det_thresh = if frame.metric < 30.0 { 0.45 } else { 0.55 };
                         if let Some((det, _, mut emb)) = engines.detect_and_encode_best(
@@ -1103,18 +1115,28 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                         )? {
                             let hash = compute_biohash(&emb, &bank.salt);
                             zeroize_f32(&mut emb);
+                            if let Some(ref mut npu) = engines.npu {
+                                rgb_lmk_opt = npu
+                                    .landmarks_106(
+                                        &frame.rgb,
+                                        frame.width,
+                                        frame.height,
+                                        [det.x1, det.y1, det.x2, det.y2],
+                                    )
+                                    .ok();
+                            }
                             rgb_det_opt = Some(det.clone());
                             got_rgb = Some((det.score, hash));
                         }
                     }
-                    preview_rgb = Some((frame.rgb, frame.width, frame.height, rgb_det_opt));
+                    preview_rgb = Some((frame.rgb, frame.width, frame.height, rgb_det_opt, rgb_lmk_opt));
                 }
             }
 
             if preview_rgb.is_some() || preview_ir.is_some() {
                 meta_history::write_preview_frame(
-                    preview_rgb.as_ref().map(|(b, w, h, d)| (b.as_slice(), *w, *h, d.as_ref())),
-                    preview_ir.as_ref().map(|(b, w, h, d)| (b.as_slice(), *w, *h, d.as_ref())),
+                    preview_rgb.as_ref().map(|(b, w, h, d, l)| (b.as_slice(), *w, *h, d.as_ref(), l.as_deref())),
+                    preview_ir.as_ref().map(|(b, w, h, d, l)| (b.as_slice(), *w, *h, d.as_ref(), l.as_deref())),
                 );
             }
 

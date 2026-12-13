@@ -151,7 +151,7 @@ const EN: Strings = Strings {
     vault_not_enrolled: "Not enrolled",
 
     grp_preview_title: "Live Dual-Camera Enrollment",
-    grp_preview_desc: "Left: RGB Camera (Green Box) · Right: 850nm IR Camera (Cyan Box)",
+    grp_preview_desc: "Left: RGB Camera · Right: 850nm IR Camera (106-pt Yellow Landmark Dots)",
     preview_idle_hint: "Click 'Enroll Face' to start live dual-camera preview & capture",
     preview_enrolling_hint: "Look directly at the camera — capturing synchronized IR + RGB frames...",
     btn_enroll: "Enroll New Face",
@@ -264,7 +264,7 @@ const ZH_HANS: Strings = Strings {
     vault_not_enrolled: "未录入",
 
     grp_preview_title: "双摄实时预览与录入",
-    grp_preview_desc: "左侧：RGB 彩色摄像头（绿框） · 右侧：850nm 红外摄像头（青框）",
+    grp_preview_desc: "左侧：RGB 彩色摄像头 · 右侧：850nm 红外摄像头（106 点黄色特征点实时覆盖）",
     preview_idle_hint: "点击「录入新面容」开启双摄实时画面并同步采集",
     preview_enrolling_hint: "请正视摄像头 — 正在同步采集红外 + RGB 面容锚点...",
     btn_enroll: "录入新面容",
@@ -377,7 +377,7 @@ const ZH_HANT: Strings = Strings {
     vault_not_enrolled: "未登錄",
 
     grp_preview_title: "雙攝即時預覽與登錄",
-    grp_preview_desc: "左側：RGB 彩色攝影機（綠框） · 右側：850nm 紅外攝影機（青框）",
+    grp_preview_desc: "左側：RGB 彩色攝影機 · 右側：850nm 紅外攝影機（106 點黃色特徵點即時覆蓋）",
     preview_idle_hint: "點選「登錄新面容」開啟雙攝即時畫面並同步擷取",
     preview_enrolling_hint: "請正視攝影機 — 正在同步擷取紅外 + RGB 面容錨點...",
     btn_enroll: "登錄新面容",

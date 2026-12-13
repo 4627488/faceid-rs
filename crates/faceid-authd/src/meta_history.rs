@@ -121,47 +121,23 @@ pub fn clear_history(vault_dir: &str) -> Result<(), String> {
 
 /// Composite a 720x270 RGB24 live preview: left 354x270 = RGB camera, right 354x270 = IR camera
 /// with a 12px dark gap, aspect-preserving center-crop + bilinear scaling (ZERO stretching),
-/// and Face ID style L-shaped corner brackets around detected faces.
+/// and glowing golden-yellow 106-point facial landmark dots overlaid on the face.
 pub fn write_preview_frame(
-    rgb_frame: Option<(&[u8], usize, usize, Option<&FaceDetection>)>,
-    ir_frame: Option<(&[u8], usize, usize, Option<&FaceDetection>)>,
+    rgb_frame: Option<(&[u8], usize, usize, Option<&FaceDetection>, Option<&[(f32, f32)]>)>,
+    ir_frame: Option<(&[u8], usize, usize, Option<&FaceDetection>, Option<&[(f32, f32)]>)>,
 ) {
     let gap = 12usize;
     let panel_w = (PREVIEW_W - gap) / 2;
     let right_x0 = panel_w + gap;
     let mut canvas = vec![20u8; PREVIEW_W * PREVIEW_H * 3];
 
-    if let Some((buf, sw, sh, det)) = rgb_frame {
+    if let Some((buf, sw, sh, det, lmk)) = rgb_frame {
         let crop = blit_cover_bilinear(&mut canvas, PREVIEW_W, 0, panel_w, PREVIEW_H, buf, sw, sh);
-        if let Some(d) = det {
-            draw_corner_brackets(
-                &mut canvas,
-                PREVIEW_W,
-                PREVIEW_H,
-                0,
-                panel_w,
-                PREVIEW_H,
-                crop,
-                d,
-                [52, 211, 153], // emerald
-            );
-        }
+        draw_yellow_face_dots(&mut canvas, PREVIEW_W, PREVIEW_H, 0, panel_w, PREVIEW_H, crop, det, lmk);
     }
-    if let Some((buf, sw, sh, det)) = ir_frame {
+    if let Some((buf, sw, sh, det, lmk)) = ir_frame {
         let crop = blit_cover_bilinear(&mut canvas, PREVIEW_W, right_x0, panel_w, PREVIEW_H, buf, sw, sh);
-        if let Some(d) = det {
-            draw_corner_brackets(
-                &mut canvas,
-                PREVIEW_W,
-                PREVIEW_H,
-                right_x0,
-                panel_w,
-                PREVIEW_H,
-                crop,
-                d,
-                [56, 189, 248], // sky cyan
-            );
-        }
+        draw_yellow_face_dots(&mut canvas, PREVIEW_W, PREVIEW_H, right_x0, panel_w, PREVIEW_H, crop, det, lmk);
     }
 
     if let Some(parent) = Path::new(PREVIEW_PATH).parent() {
@@ -245,9 +221,10 @@ fn blit_cover_bilinear(
     CropRect { x0: cx0, y0: cy0, w: cw, h: ch }
 }
 
-/// Draw clean Face ID style L-shaped corner brackets using the exact center-crop transform.
+/// Draw soft anti-aliased golden-yellow dots directly over the face (106-pt NPU landmarks,
+/// or a clean face-masked dot lattice fallback when NPU landmarks aren't available).
 #[allow(clippy::too_many_arguments)]
-fn draw_corner_brackets(
+fn draw_yellow_face_dots(
     dst: &mut [u8],
     dst_w: usize,
     dst_h: usize,
@@ -255,59 +232,64 @@ fn draw_corner_brackets(
     panel_w: usize,
     panel_h: usize,
     crop: CropRect,
-    det: &FaceDetection,
-    color: [u8; 3],
+    det: Option<&FaceDetection>,
+    lmk106: Option<&[(f32, f32)]>,
 ) {
     if crop.w <= 1.0 || crop.h <= 1.0 {
         return;
     }
-    let map_x = |sx: f32| -> usize {
-        (((sx - crop.x0) / crop.w) * panel_w as f32)
-            .round()
-            .clamp(0.0, (panel_w - 1) as f32) as usize
-            + x_off
-    };
-    let map_y = |sy: f32| -> usize {
-        (((sy - crop.y0) / crop.h) * panel_h as f32)
-            .round()
-            .clamp(0.0, (panel_h - 1) as f32) as usize
-    };
 
-    let x1 = map_x(det.x1);
-    let y1 = map_y(det.y1);
-    let x2 = map_x(det.x2);
-    let y2 = map_y(det.y2);
-    if x2 <= x1 + 8 || y2 <= y1 + 8 {
-        return;
+    let mut points: Vec<(f32, f32)> = Vec::new();
+    if let Some(pts) = lmk106 {
+        points.extend_from_slice(pts);
+    } else if let Some(d) = det {
+        let cx = (d.x1 + d.x2) * 0.5;
+        let cy = (d.y1 + d.y2) * 0.5;
+        let rx = (d.x2 - d.x1) * 0.46;
+        let ry = (d.y2 - d.y1) * 0.48;
+        for row in -4..=4 {
+            for col in -3..=3 {
+                let nx = col as f32 / 3.4;
+                let ny = row as f32 / 4.2;
+                if nx * nx + ny * ny <= 0.92 {
+                    points.push((cx + nx * rx, cy + ny * ry));
+                }
+            }
+        }
     }
 
-    let corner = ((x2 - x1).min(y2 - y1) / 5).clamp(10, 26);
-    let thick = 3usize;
+    let color = [255.0f32, 214.0f32, 58.0f32]; // warm golden yellow
+    let radius = 2.0f32;
 
-    let set_px = |buf: &mut [u8], px: usize, py: usize| {
-        if px < dst_w && py < dst_h {
-            let i = (py * dst_w + px) * 3;
-            buf[i] = color[0];
-            buf[i + 1] = color[1];
-            buf[i + 2] = color[2];
+    for (sx, sy) in points {
+        let fx = ((sx - crop.x0) / crop.w) * panel_w as f32;
+        let fy = ((sy - crop.y0) / crop.h) * panel_h as f32;
+        if fx < 1.0 || fy < 1.0 || fx >= (panel_w - 1) as f32 || fy >= (panel_h - 1) as f32 {
+            continue;
         }
-    };
+        let px0 = (fx.floor() as isize - 2).max(0) as usize;
+        let px1 = (fx.ceil() as isize + 2).min(panel_w as isize - 1) as usize;
+        let py0 = (fy.floor() as isize - 2).max(0) as usize;
+        let py1 = (fy.ceil() as isize + 2).min(panel_h as isize - 1) as usize;
 
-    for t in 0..thick {
-        // Top-left & top-right horizontal
-        for dx in 0..corner {
-            set_px(dst, x1 + dx, y1 + t);
-            set_px(dst, x2.saturating_sub(dx), y1 + t);
-            // Bottom-left & bottom-right horizontal
-            set_px(dst, x1 + dx, y2.saturating_sub(t));
-            set_px(dst, x2.saturating_sub(dx), y2.saturating_sub(t));
-        }
-        // Vertical legs
-        for dy in 0..corner {
-            set_px(dst, x1 + t, y1 + dy);
-            set_px(dst, x2.saturating_sub(t), y1 + dy);
-            set_px(dst, x1 + t, y2.saturating_sub(dy));
-            set_px(dst, x2.saturating_sub(t), y2.saturating_sub(dy));
+        for py in py0..=py1 {
+            for px in px0..=px1 {
+                let d2 = (px as f32 - fx).powi(2) + (py as f32 - fy).powi(2);
+                let dist = d2.sqrt();
+                if dist <= radius {
+                    let alpha = ((radius - dist) / radius).powf(0.75) * 0.92;
+                    let gx = x_off + px;
+                    if gx < dst_w && py < dst_h {
+                        let i = (py * dst_w + gx) * 3;
+                        for c in 0..3 {
+                            let bg = dst[i + c] as f32;
+                            dst[i + c] = (bg * (1.0 - alpha) + color[c] * alpha)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
         }
     }
 }

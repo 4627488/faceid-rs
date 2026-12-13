@@ -61,6 +61,16 @@ pub mod npu_auth {
         ) -> Result<LivenessResult, String> {
             Err("OpenVINO NPU not available".to_string())
         }
+
+        pub fn landmarks_106(
+            &mut self,
+            _rgb: &[u8],
+            _w: usize,
+            _h: usize,
+            _bbox: [f32; 4],
+        ) -> Result<Vec<(f32, f32)>, String> {
+            Err("OpenVINO NPU not available".to_string())
+        }
     }
 }
 

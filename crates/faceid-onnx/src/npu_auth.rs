@@ -183,6 +183,53 @@ impl NpuAuthEngine {
         Ok(AttentionResult { passed, ear, yaw })
     }
 
+    /// Extract 106 facial landmark points in original image pixel coordinates `(x, y)` on Intel NPU (~1.4 ms).
+    pub fn landmarks_106(
+        &mut self,
+        rgb: &[u8],
+        w: usize,
+        h: usize,
+        bbox: [f32; 4],
+    ) -> Result<Vec<(f32, f32)>, String> {
+        let bw = (bbox[2] - bbox[0]).max(1.0);
+        let bh = (bbox[3] - bbox[1]).max(1.0);
+        let cx = (bbox[0] + bbox[2]) * 0.5;
+        let cy = (bbox[1] + bbox[3]) * 0.5;
+        let side = bw.max(bh) * 1.5;
+
+        let plane = LMK_SIZE * LMK_SIZE;
+        let x0 = cx - side * 0.5;
+        let y0 = cy - side * 0.5;
+        let step = side / LMK_SIZE as f32;
+
+        for dy in 0..LMK_SIZE {
+            let sy = ((y0 + (dy as f32 + 0.5) * step).round() as isize).clamp(0, (h - 1) as isize) as usize;
+            let srow = sy * w * 3;
+            let drow = dy * LMK_SIZE;
+            for dx in 0..LMK_SIZE {
+                let sx = ((x0 + (dx as f32 + 0.5) * step).round() as isize).clamp(0, (w - 1) as isize) as usize;
+                let si = srow + sx * 3;
+                let di = drow + dx;
+                self.lmk_in[di] = rgb[si] as f32;
+                self.lmk_in[plane + di] = rgb[si + 1] as f32;
+                self.lmk_in[2 * plane + di] = rgb[si + 2] as f32;
+            }
+        }
+
+        let mut pts = [0.0f32; 212];
+        let rc = unsafe { ov_auth_run_lmk(self.raw, self.lmk_in.as_mut_ptr(), pts.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(format!("NPU 2d106det infer failed (rc={rc})"));
+        }
+
+        let half = side * 0.5;
+        let mut out = Vec::with_capacity(106);
+        for i in 0..106 {
+            out.push((cx + pts[i * 2] * half, cy + pts[i * 2 + 1] * half));
+        }
+        Ok(out)
+    }
+
     /// Silent-Face-Anti-Spoofing MiniFASNetV2 (2.7x 80x80 BGR [0..255]) on Intel NPU.
     /// Class 1 = Real Live Face; Class 0/2 = Paper/Screen/Mask Spoof.
     pub fn check_liveness_rgb(
