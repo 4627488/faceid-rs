@@ -7,6 +7,7 @@ use std::process::Command;
 #[derive(Debug)]
 pub struct HardwareReport {
     pub v4l2_devices: Vec<(String, String)>,
+    pub msxu_ir_devices: Vec<(String, u8)>,
     pub has_hm1092_ipu: bool,
     pub has_dio5644_emitter: bool,
     pub has_tpm2: bool,
@@ -25,7 +26,15 @@ pub fn detect_hardware() -> HardwareReport {
             let label = fs::read_to_string(format!("/sys/class/video4linux/{name}/name"))
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
-            v4l2_devices.push((format!("/dev/{name}"), label));
+            let dev_path = format!("/dev/{name}");
+            v4l2_devices.push((dev_path, label));
+        }
+    }
+
+    let mut msxu_ir_devices = Vec::new();
+    for (dev, _) in &v4l2_devices {
+        if let Some(unit) = crate::gst_streams::find_msxu_faceauth_unit(dev) {
+            msxu_ir_devices.push((dev.clone(), unit));
         }
     }
 
@@ -57,6 +66,7 @@ pub fn detect_hardware() -> HardwareReport {
 
     HardwareReport {
         v4l2_devices,
+        msxu_ir_devices,
         has_hm1092_ipu,
         has_dio5644_emitter,
         has_tpm2,
