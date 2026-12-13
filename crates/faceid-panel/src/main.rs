@@ -4,6 +4,7 @@
 
 #[cfg(has_gtk4_adw)]
 mod gtk_ffi;
+mod i18n;
 
 #[cfg(not(has_gtk4_adw))]
 fn main() {
@@ -29,6 +30,7 @@ mod app {
     use std::thread;
 
     use crate::gtk_ffi::*;
+    use crate::i18n::tr;
 
     enum UiEvent {
         LogLine(String),
@@ -126,6 +128,7 @@ mod app {
     fn probe_status_async() {
         let tx = UI.with(|c| c.borrow().as_ref().map(|u| u.tx.clone()));
         let Some(tx) = tx else { return };
+        let s = tr();
         thread::spawn(move || {
             let svc_active = Command::new("systemctl")
                 .args(["is-active", "faceid-auth.service"])
@@ -137,18 +140,21 @@ mod app {
                 .output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .unwrap_or_else(|_| "unknown".to_string());
-            let daemon = format!("service: {svc_active}  |  socket: {sock_active}");
+            let daemon = format!(
+                "{}: {}  |  {}: {}",
+                s.daemon_fmt_service, svc_active, s.daemon_fmt_socket, sock_active
+            );
 
             let has_npu_dev = Path::new("/dev/accel/accel0").exists();
             let has_models = Path::new("/usr/local/share/faceid-models/w600k_r50.onnx").exists()
                 && Path::new("/usr/local/share/faceid-models/2d106det.onnx").exists()
                 && Path::new("/usr/local/share/faceid-models/minifasnet_v2.onnx").exists();
             let npu = if has_npu_dev && has_models {
-                "Active — ResNet50 ArcFace + 2d106det Attention + MiniFASNetV2".to_string()
+                s.npu_active.to_string()
             } else if has_npu_dev {
-                "Intel NPU detected — optional 5-layer ONNX models not installed".to_string()
+                s.npu_no_models.to_string()
             } else {
-                "CPU fallback — SCRFD + MobileFaceNet ArcFace".to_string()
+                s.npu_cpu_fallback.to_string()
             };
 
             let has_tpm = Command::new("/usr/bin/systemd-creds")
@@ -156,15 +162,16 @@ mod app {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
-                .map(|s| s.success())
+                .map(|st| st.success())
                 .unwrap_or(false);
             let user = current_user();
             let cred_path = format!("/var/lib/faceid-rs/{user}.cred");
             let enrolled = Path::new(&cred_path).exists();
             let vault = format!(
-                "TPM 2.0: {}  |  User '{user}': {}",
-                if has_tpm { "Sealed (systemd-creds)" } else { "Host Key" },
-                if enrolled { "Enrolled (BioHash)" } else { "Not enrolled" }
+                "TPM 2.0: {}  |  {} '{user}': {}",
+                if has_tpm { s.vault_tpm_sealed } else { s.vault_host_key },
+                s.vault_user,
+                if enrolled { s.vault_enrolled } else { s.vault_not_enrolled }
             );
 
             post_event(&tx, UiEvent::StatusUpdated { daemon, npu, vault });
@@ -182,6 +189,7 @@ mod app {
             Some(ui.tx.clone())
         });
         let Some(tx) = tx else { return };
+        let s = tr();
 
         post_event(&tx, UiEvent::Busy(true));
         post_event(&tx, UiEvent::LogLine(format!(">>> {label}")));
@@ -211,19 +219,18 @@ mod app {
                     if let Some(h) = err_thread {
                         let _ = h.join();
                     }
-                    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+                    let ok = child.wait().map(|st| st.success()).unwrap_or(false);
                     post_event(
                         &tx,
-                        UiEvent::Toast(if ok {
-                            format!("{label}: succeeded")
-                        } else {
-                            format!("{label}: failed or cancelled")
-                        }),
+                        UiEvent::Toast(format!(
+                            "{label}: {}",
+                            if ok { s.toast_ok_suffix } else { s.toast_fail_suffix }
+                        )),
                     );
                 }
                 Err(e) => {
-                    post_event(&tx, UiEvent::LogLine(format!("Failed to launch {prog}: {e}")));
-                    post_event(&tx, UiEvent::Toast(format!("{label}: launch error")));
+                    post_event(&tx, UiEvent::LogLine(format!("{prog}: {e}")));
+                    post_event(&tx, UiEvent::Toast(format!("{label}: {}", s.toast_launch_err)));
                 }
             }
             post_event(&tx, UiEvent::Busy(false));
@@ -238,7 +245,7 @@ mod app {
     extern "C" fn on_enroll_both(_btn: *mut GtkWidget, _data: *mut c_void) {
         let user = current_user();
         run_command_async(
-            "Enroll Face (IR + RGB)",
+            tr().act_enroll,
             "pkexec".to_string(),
             vec![authd_bin().to_string(), "enroll".to_string(), user, "both".to_string(), "4".to_string()],
         );
@@ -247,7 +254,7 @@ mod app {
     extern "C" fn on_test_unlock(_btn: *mut GtkWidget, _data: *mut c_void) {
         let user = current_user();
         run_command_async(
-            "Live Security Test",
+            tr().act_test,
             "pkexec".to_string(),
             vec![authd_bin().to_string(), "test".to_string(), user],
         );
@@ -255,7 +262,7 @@ mod app {
 
     extern "C" fn on_probe(_btn: *mut GtkWidget, _data: *mut c_void) {
         run_command_async(
-            "Probe NPU & Sensors",
+            tr().act_probe,
             authd_bin().to_string(),
             vec!["probe".to_string()],
         );
@@ -263,7 +270,7 @@ mod app {
 
     extern "C" fn on_restart_daemon(_btn: *mut GtkWidget, _data: *mut c_void) {
         run_command_async(
-            "Restart Face ID Daemon",
+            tr().act_restart,
             "pkexec".to_string(),
             vec!["systemctl".to_string(), "restart".to_string(), "faceid-auth.service".to_string()],
         );
@@ -272,7 +279,7 @@ mod app {
     extern "C" fn on_revoke(_btn: *mut GtkWidget, _data: *mut c_void) {
         let user = current_user();
         run_command_async(
-            "Revoke BioHash Templates",
+            tr().act_revoke,
             "pkexec".to_string(),
             vec![authd_bin().to_string(), "revoke".to_string(), user],
         );
@@ -321,14 +328,15 @@ mod app {
     }
 
     extern "C" fn on_activate(app: *mut AdwApplication, _data: *mut c_void) {
+        let s = tr();
         unsafe {
             let win = adw_application_window_new(app);
-            gtk_window_set_default_size(win, 680, 760);
+            gtk_window_set_default_size(win, 680, 740);
 
             let toolbar_view = adw_toolbar_view_new();
             let header = adw_header_bar_new();
-            let t_main = cstr("Face ID");
-            let t_sub = cstr("Pure-Rust NPU Biometric Security");
+            let t_main = cstr(s.app_title);
+            let t_sub = cstr(s.app_subtitle);
             let title_widget = adw_window_title_new(t_main.as_ptr(), t_sub.as_ptr());
             adw_header_bar_set_title_widget(header, title_widget);
 
@@ -337,7 +345,7 @@ mod app {
 
             let icon = cstr("view-refresh-symbolic");
             let refresh_btn = gtk_button_new_from_icon_name(icon.as_ptr());
-            let tip = cstr("Refresh Status");
+            let tip = cstr(s.refresh_tooltip);
             gtk_widget_set_tooltip_text(refresh_btn, tip.as_ptr());
             connect_clicked(refresh_btn, on_refresh);
             adw_header_bar_pack_end(header, refresh_btn);
@@ -349,14 +357,14 @@ mod app {
 
             // Group 1: System & Hardware Status
             let grp_status = adw_preferences_group_new();
-            let g1_t = cstr("Hardware &amp; Security Status");
-            let g1_d = cstr("5-Layer Protection: Active IR + Simultaneous RGB + ResNet50 NPU + Attention-Aware + MiniFASNetV2 + TPM 2.0 BioHash");
+            let g1_t = cstr(s.grp_status_title);
+            let g1_d = cstr(s.grp_status_desc);
             adw_preferences_group_set_title(grp_status, g1_t.as_ptr());
             adw_preferences_group_set_description(grp_status, g1_d.as_ptr());
 
-            let (row_daemon, _) = make_action_row("Authentication Daemon", "Checking...", None, None);
-            let (row_npu, _) = make_action_row("Intel NPU 5-Layer Engine", "Checking...", None, None);
-            let (row_vault, _) = make_action_row("TPM 2.0 BioHash Vault", "Checking...", None, None);
+            let (row_daemon, _) = make_action_row(s.row_daemon_title, s.checking, None, None);
+            let (row_npu, _) = make_action_row(s.row_npu_title, s.checking, None, None);
+            let (row_vault, _) = make_action_row(s.row_vault_title, s.checking, None, None);
             adw_preferences_group_add(grp_status, row_daemon);
             adw_preferences_group_add(grp_status, row_npu);
             adw_preferences_group_add(grp_status, row_vault);
@@ -364,13 +372,13 @@ mod app {
 
             // Group 2: Biometric Enrollment & Verification
             let grp_bio = adw_preferences_group_new();
-            let g2_t = cstr("Biometric Enrollment &amp; Verification");
+            let g2_t = cstr(s.grp_bio_title);
             adw_preferences_group_set_title(grp_bio, g2_t.as_ptr());
 
             let (r_enroll, b_enroll) = make_action_row(
-                "Enroll Face (IR + RGB Simultaneous)",
-                "Capture synchronized IR &amp; RGB anchors in one pass and seal to TPM 2.0",
-                Some("Enroll Face"),
+                s.row_enroll_title,
+                s.row_enroll_sub,
+                Some(s.btn_enroll),
                 Some("suggested-action"),
             );
             if let Some(b) = b_enroll {
@@ -380,9 +388,9 @@ mod app {
             adw_preferences_group_add(grp_bio, r_enroll);
 
             let (r_test, b_test) = make_action_row(
-                "Test Live Unlock",
-                "Verify full 5-layer NPU recognition, EAR attention, and MiniFASNetV2 liveness",
-                Some("Run Test"),
+                s.row_test_title,
+                s.row_test_sub,
+                Some(s.btn_test),
                 None,
             );
             if let Some(b) = b_test {
@@ -392,9 +400,9 @@ mod app {
             adw_preferences_group_add(grp_bio, r_test);
 
             let (r_probe, b_probe) = make_action_row(
-                "Probe NPU &amp; Sensors",
-                "Inspect live Eye Aspect Ratio (EAR), head yaw, and anti-spoofing score",
-                Some("Probe"),
+                s.row_probe_title,
+                s.row_probe_sub,
+                Some(s.btn_probe),
                 None,
             );
             if let Some(b) = b_probe {
@@ -406,13 +414,13 @@ mod app {
 
             // Group 3: Daemon & Maintenance
             let grp_maint = adw_preferences_group_new();
-            let g3_t = cstr("Daemon &amp; Maintenance");
+            let g3_t = cstr(s.grp_maint_title);
             adw_preferences_group_set_title(grp_maint, g3_t.as_ptr());
 
             let (r_restart, b_restart) = make_action_row(
-                "Restart Face ID Daemon",
-                "Reload NPU models and systemd socket listener",
-                Some("Restart"),
+                s.row_restart_title,
+                s.row_restart_sub,
+                Some(s.btn_restart),
                 None,
             );
             if let Some(b) = b_restart {
@@ -422,9 +430,9 @@ mod app {
             adw_preferences_group_add(grp_maint, r_restart);
 
             let (r_revoke, b_revoke) = make_action_row(
-                "Revoke All BioHash Templates",
-                "Permanently shred &amp; delete TPM-sealed templates for current user",
-                Some("Revoke"),
+                s.row_revoke_title,
+                s.row_revoke_sub,
+                Some(s.btn_revoke),
                 Some("destructive-action"),
             );
             if let Some(b) = b_revoke {
@@ -436,7 +444,7 @@ mod app {
 
             // Group 4: Live Console Output
             let grp_log = adw_preferences_group_new();
-            let g4_t = cstr("Live Diagnostic Output");
+            let g4_t = cstr(s.grp_log_title);
             adw_preferences_group_set_title(grp_log, g4_t.as_ptr());
 
             let text_view = gtk_text_view_new();
@@ -449,7 +457,7 @@ mod app {
             gtk_widget_set_margin_end(text_view, 10);
 
             let text_buf = gtk_text_view_get_buffer(text_view);
-            let init_msg = cstr("Ready. Select an action above to enroll, test, or probe Face ID.\n");
+            let init_msg = cstr(s.log_ready);
             gtk_text_buffer_set_text(text_buf, init_msg.as_ptr(), -1);
 
             let sw = gtk_scrolled_window_new();
