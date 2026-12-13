@@ -62,9 +62,30 @@ pub mod npu_auth {
             Err("OpenVINO NPU not available".to_string())
         }
     }
+
+    pub struct OvNpuSession;
+
+    impl OvNpuSession {
+        pub fn load(_path: &str, _static_shape: &[i64], _cache_dir: &str) -> Result<Self, String> {
+            Err("OpenVINO NPU support was not compiled in".to_string())
+        }
+
+        pub fn num_outputs(&self) -> usize {
+            0
+        }
+
+        pub fn run_f32(
+            &mut self,
+            _input: &[f32],
+            _shape: &[i64],
+            _out_bufs: &mut [Vec<f32>],
+        ) -> Result<Vec<usize>, String> {
+            Err("OpenVINO NPU not available".to_string())
+        }
+    }
 }
 
-pub use npu_auth::{AttentionResult, LivenessResult, NpuAuthEngine};
+pub use npu_auth::{AttentionResult, LivenessResult, NpuAuthEngine, OvNpuSession};
 pub use scrfd_arcface::{EMBEDDING_DIM, FaceDetection, FacePipeline, FaceResult};
 
 pub fn has_compiled_npu_support() -> bool {

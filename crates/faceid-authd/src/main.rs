@@ -158,7 +158,8 @@ impl WarmEngines {
         } else {
             rec_candidate.clone()
         };
-        let pipe = FacePipeline::load(&det, &cpu_rec)?;
+        let cache_dir = writable_npu_cache_dir(&cfg.npu_cache_dir)
+            .unwrap_or_else(|| "/tmp/faceid-npu-cache".to_string());
 
         let use_npu_rec = cfg.recognizer_model != "w600k_mbf.onnx";
         let lmk_file = if cfg.attention_model == "disabled" {
@@ -181,12 +182,10 @@ impl WarmEngines {
             && Path::new(&lmk).exists()
             && Path::new(&liv).exists()
         {
-            let cache_dir = writable_npu_cache_dir(&cfg.npu_cache_dir)
-                .unwrap_or_else(|| "/tmp/faceid-npu-cache".to_string());
             match NpuAuthEngine::load(&rec_candidate, &lmk, &liv, &cache_dir) {
                 Ok(e) => Some(e),
                 Err(err) => {
-                    eprintln!("faceid-authd: NPU engine unavailable ({err}), falling back to CPU recognizer");
+                    eprintln!("faceid-authd: NPU engine unavailable ({err}), falling back to baseline recognizer");
                     None
                 }
             }
@@ -194,7 +193,29 @@ impl WarmEngines {
             None
         };
 
+        // Load SCRFD detector (and baseline recognizer only when 5-layer NPU engine is absent)
+        // onto Intel NPU when enabled, sharing the refcounted OpenVINO core and falling back to ORT CPU.
+        let rec_opt = if npu.is_some() {
+            None
+        } else {
+            Some(cpu_rec.as_str())
+        };
+        let pipe = FacePipeline::load_with_npu(&det, rec_opt, cfg.npu_enabled, &cache_dir)?;
+
         Ok(Self { pipe, npu })
+    }
+
+    fn summary(&self) -> String {
+        let det_dev = if self.pipe.det_is_npu() { "NPU" } else { "CPU" };
+        if let Some(ref npu) = self.npu {
+            let auth_dev = if npu.is_npu { "NPU" } else { "CPU" };
+            format!(
+                "Intel NPU 5-Layer (SCRFD[{det_dev}] + ResNet50[{auth_dev}] + 2d106det[{auth_dev}] + MiniFASNetV2[{auth_dev}])"
+            )
+        } else {
+            let rec_dev = if self.pipe.rec_is_npu() { "NPU" } else { "CPU" };
+            format!("Baseline (SCRFD[{det_dev}] + MobileFaceNet[{rec_dev}])")
+        }
     }
 
     fn detect_and_encode_best(
@@ -708,10 +729,10 @@ impl EngineCache {
         if self.inner.is_none() {
             let t0 = Instant::now();
             let eng = WarmEngines::load(cfg)?;
-            let has_npu = eng.npu.is_some();
             eprintln!(
-                "faceid-authd: loaded models in {:.2}s (npu_5layer={has_npu})",
-                t0.elapsed().as_secs_f64()
+                "faceid-authd: loaded models in {:.2}s [{}]",
+                t0.elapsed().as_secs_f64(),
+                eng.summary()
             );
             self.inner = Some(eng);
         }
@@ -750,9 +771,9 @@ fn run_persistent_daemon(cfg: Config) -> Result<(), String> {
         let t0 = Instant::now();
         let eng = WarmEngines::load(&cfg)?;
         eprintln!(
-            "faceid-authd: preloaded on startup in {:.2}s (npu_5layer={})",
+            "faceid-authd: preloaded on startup in {:.2}s [{}]",
             t0.elapsed().as_secs_f64(),
-            eng.npu.is_some()
+            eng.summary()
         );
         Some(eng)
     } else {
@@ -1229,7 +1250,7 @@ fn cli_test(cfg: &Config, username: &str) -> Result<(), String> {
 
 fn cli_probe(cfg: &Config) -> Result<(), String> {
     let mut engines = WarmEngines::load(cfg)?;
-    println!("Engine: {}", if engines.npu.is_some() { "Intel NPU 5-Layer (ResNet50 + 2d106det + MiniFASNetV2)" } else { "CPU MobileFaceNet (SCRFD + ArcFace)" });
+    println!("Engine: {}", engines.summary());
 
     let rgb_src = open_rgb_source(cfg).ok().flatten();
     let mut ir_src = open_ir_source(cfg).ok().flatten();

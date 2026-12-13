@@ -16,6 +16,11 @@ struct OvAuthEngineRaw {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct OvNpuRunnerRaw {
+    _private: [u8; 0],
+}
+
 #[link(name = "ov_auth_shim", kind = "static")]
 #[link(name = "openvino_c")]
 unsafe extern "C" {
@@ -30,6 +35,25 @@ unsafe extern "C" {
     fn ov_auth_run_lmk(e: *mut OvAuthEngineRaw, in_nchw: *mut f32, out_212: *mut f32) -> c_int;
     fn ov_auth_run_fas(e: *mut OvAuthEngineRaw, in_nchw: *mut f32, out_3: *mut f32) -> c_int;
     fn ov_auth_destroy(e: *mut OvAuthEngineRaw);
+
+    fn ov_npu_runner_create(
+        model_path: *const c_char,
+        input_shape: *const i64,
+        input_rank: usize,
+        cache_dir: *const c_char,
+    ) -> *mut OvNpuRunnerRaw;
+    fn ov_npu_runner_num_outputs(r: *const OvNpuRunnerRaw) -> usize;
+    fn ov_npu_runner_run_f32(
+        r: *mut OvNpuRunnerRaw,
+        input_data: *const f32,
+        input_shape: *const i64,
+        input_rank: usize,
+        out_ptrs: *mut *mut f32,
+        out_caps: *const usize,
+        out_lens: *mut usize,
+        max_outputs: usize,
+    ) -> c_int;
+    fn ov_npu_runner_destroy(r: *mut OvNpuRunnerRaw);
 }
 
 pub struct AttentionResult {
@@ -244,6 +268,81 @@ impl Drop for NpuAuthEngine {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             unsafe { ov_auth_destroy(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Multi-output Intel NPU session over OpenVINO C API (used for SCRFD & MobileFaceNet).
+pub struct OvNpuSession {
+    raw: *mut OvNpuRunnerRaw,
+    num_outputs: usize,
+}
+
+unsafe impl Send for OvNpuSession {}
+
+impl OvNpuSession {
+    pub fn load(path: &str, static_shape: &[i64], cache_dir: &str) -> Result<Self, String> {
+        if !cache_dir.is_empty() {
+            let _ = fs::create_dir_all(cache_dir);
+        }
+        let cpath = CString::new(path).map_err(|_| "invalid model path")?;
+        let ccache = CString::new(cache_dir).map_err(|_| "invalid cache_dir")?;
+        let raw = unsafe {
+            ov_npu_runner_create(
+                cpath.as_ptr(),
+                static_shape.as_ptr(),
+                static_shape.len(),
+                ccache.as_ptr(),
+            )
+        };
+        if raw.is_null() {
+            return Err(format!("OpenVINO NPU load failed for {path}"));
+        }
+        let num_outputs = unsafe { ov_npu_runner_num_outputs(raw) };
+        Ok(Self { raw, num_outputs })
+    }
+
+    pub fn num_outputs(&self) -> usize {
+        self.num_outputs
+    }
+
+    pub fn run_f32(
+        &mut self,
+        input: &[f32],
+        shape: &[i64],
+        out_bufs: &mut [Vec<f32>],
+    ) -> Result<Vec<usize>, String> {
+        if out_bufs.len() < self.num_outputs {
+            return Err("output buffer slice too small".to_string());
+        }
+        let mut ptrs: Vec<*mut f32> = out_bufs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        let caps: Vec<usize> = out_bufs.iter().map(|v| v.len()).collect();
+        let mut lens = vec![0usize; self.num_outputs];
+
+        let rc = unsafe {
+            ov_npu_runner_run_f32(
+                self.raw,
+                input.as_ptr(),
+                shape.as_ptr(),
+                shape.len(),
+                ptrs.as_mut_ptr(),
+                caps.as_ptr(),
+                lens.as_mut_ptr(),
+                self.num_outputs,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("OpenVINO NPU inference failed (rc={rc})"));
+        }
+        Ok(lens)
+    }
+}
+
+impl Drop for OvNpuSession {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { ov_npu_runner_destroy(self.raw) };
             self.raw = std::ptr::null_mut();
         }
     }
