@@ -32,10 +32,19 @@ face_timeout_secs = 5
 total_timeout_secs = 30
 
 [npu]
-# Auto-uses Intel NPU (/dev/accel/accel0) via OpenVINO when w600k_r50.onnx,
-# 2d106det.onnx, and minifasnet_v2.onnx are present in models_dir.
+# Auto-uses Intel NPU (/dev/accel/accel0) via OpenVINO when NPU models are present.
 enabled = true
 cache_dir = "/var/cache/faceid-npu"
+
+[models]
+# Detector candidates: det_500m.onnx | det_2.5g.onnx | det_10g.onnx
+detector = "det_500m.onnx"
+# Recognizer candidates: w600k_r50.onnx | w600k_mbf.onnx | glintr100.onnx
+recognizer = "w600k_r50.onnx"
+# Attention-Aware candidates: 2d106det.onnx | disabled
+attention = "2d106det.onnx"
+# RGB Anti-Spoofing candidates: minifasnet_v2.onnx | disabled
+liveness = "minifasnet_v2.onnx"
 
 [security]
 # Attention-Aware (Apple Face ID style): require eyes open + looking at screen

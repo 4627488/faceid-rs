@@ -77,6 +77,11 @@ pub struct Config {
     pub attention_yaw_max: f32,
     pub liveness_enabled: bool,
     pub liveness_min_prob: f32,
+
+    pub detector_model: String,
+    pub recognizer_model: String,
+    pub attention_model: String,
+    pub liveness_model: String,
 }
 
 impl Default for Config {
@@ -121,6 +126,11 @@ impl Default for Config {
             attention_yaw_max: 0.36,
             liveness_enabled: true,
             liveness_min_prob: 0.45,
+
+            detector_model: "det_500m.onnx".to_string(),
+            recognizer_model: "w600k_r50.onnx".to_string(),
+            attention_model: "2d106det.onnx".to_string(),
+            liveness_model: "minifasnet_v2.onnx".to_string(),
         }
     }
 }
@@ -277,6 +287,11 @@ impl Config {
             "security.liveness_min_prob" | "npu.liveness_min_prob" => {
                 if let Ok(x) = val.parse() { self.liveness_min_prob = x; }
             }
+
+            "models.detector" => self.detector_model = val.to_string(),
+            "models.recognizer" => self.recognizer_model = val.to_string(),
+            "models.attention" => self.attention_model = val.to_string(),
+            "models.liveness" => self.liveness_model = val.to_string(),
             _ => {}
         }
     }

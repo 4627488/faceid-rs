@@ -19,6 +19,8 @@ pub type GApplication = c_void;
 pub const G_APPLICATION_DEFAULT_FLAGS: c_int = 0;
 pub const GTK_ALIGN_CENTER: c_int = 3;
 pub const GTK_WRAP_WORD_CHAR: c_int = 3;
+pub const GTK_ORIENTATION_VERTICAL: c_int = 1;
+pub const ADW_VIEW_SWITCHER_POLICY_WIDE: c_int = 1;
 
 #[repr(C)]
 pub struct GtkTextIter {
@@ -83,8 +85,27 @@ unsafe extern "C" {
     pub fn adw_preferences_row_set_title(row: *mut GtkWidget, title: *const c_char);
     pub fn adw_action_row_set_subtitle(row: *mut AdwActionRow, subtitle: *const c_char);
     pub fn adw_action_row_add_suffix(row: *mut AdwActionRow, widget: *mut GtkWidget);
+    pub fn adw_combo_row_new() -> *mut GtkWidget;
+    pub fn adw_combo_row_set_model(row: *mut GtkWidget, model: *mut c_void);
+    pub fn adw_combo_row_set_selected(row: *mut GtkWidget, position: c_uint);
+    pub fn adw_combo_row_get_selected(row: *mut GtkWidget) -> c_uint;
+    pub fn adw_view_stack_new() -> *mut GtkWidget;
+    pub fn adw_view_stack_add_titled_with_icon(
+        stack: *mut GtkWidget,
+        child: *mut GtkWidget,
+        name: *const c_char,
+        title: *const c_char,
+        icon_name: *const c_char,
+    ) -> *mut c_void;
+    pub fn adw_view_switcher_new() -> *mut GtkWidget;
+    pub fn adw_view_switcher_set_stack(switcher: *mut GtkWidget, stack: *mut GtkWidget);
+    pub fn adw_view_switcher_set_policy(switcher: *mut GtkWidget, policy: c_int);
 
     // GTK 4
+    pub fn gtk_box_new(orientation: c_int, spacing: c_int) -> *mut GtkWidget;
+    pub fn gtk_box_append(box_: *mut GtkWidget, child: *mut GtkWidget);
+    pub fn gtk_widget_set_vexpand(widget: *mut GtkWidget, expand: c_int);
+    pub fn gtk_string_list_new(strings: *const *const c_char) -> *mut c_void;
     pub fn gtk_window_set_default_size(window: *mut GtkWindow, width: c_int, height: c_int);
     pub fn gtk_window_present(window: *mut GtkWindow);
     pub fn gtk_button_new_with_label(label: *const c_char) -> *mut GtkWidget;

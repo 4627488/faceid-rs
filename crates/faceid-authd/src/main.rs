@@ -144,26 +144,49 @@ struct WarmEngines {
 impl WarmEngines {
     fn load(cfg: &Config) -> Result<Self, String> {
         let dir = cfg.models_dir.trim_end_matches('/');
-        let det = format!("{dir}/det_500m.onnx");
-        let rec = format!("{dir}/w600k_mbf.onnx");
-        let pipe = FacePipeline::load(&det, &rec)?;
+        let det_candidate = format!("{dir}/{}", cfg.detector_model);
+        let det = if Path::new(&det_candidate).exists() {
+            det_candidate
+        } else {
+            format!("{dir}/det_500m.onnx")
+        };
 
-        let r50 = format!("{dir}/w600k_r50.onnx");
-        let lmk = format!("{dir}/2d106det.onnx");
-        let liv = format!("{dir}/minifasnet_v2.onnx");
+        let rec_candidate = format!("{dir}/{}", cfg.recognizer_model);
+        let mbf_path = format!("{dir}/w600k_mbf.onnx");
+        let cpu_rec = if Path::new(&mbf_path).exists() {
+            mbf_path
+        } else {
+            rec_candidate.clone()
+        };
+        let pipe = FacePipeline::load(&det, &cpu_rec)?;
+
+        let use_npu_rec = cfg.recognizer_model != "w600k_mbf.onnx";
+        let lmk_file = if cfg.attention_model == "disabled" {
+            "2d106det.onnx"
+        } else {
+            cfg.attention_model.as_str()
+        };
+        let liv_file = if cfg.liveness_model == "disabled" {
+            "minifasnet_v2.onnx"
+        } else {
+            cfg.liveness_model.as_str()
+        };
+        let lmk = format!("{dir}/{lmk_file}");
+        let liv = format!("{dir}/{liv_file}");
 
         let npu = if cfg.npu_enabled
+            && use_npu_rec
             && has_compiled_npu_support()
-            && Path::new(&r50).exists()
+            && Path::new(&rec_candidate).exists()
             && Path::new(&lmk).exists()
             && Path::new(&liv).exists()
         {
             let cache_dir = writable_npu_cache_dir(&cfg.npu_cache_dir)
                 .unwrap_or_else(|| "/tmp/faceid-npu-cache".to_string());
-            match NpuAuthEngine::load(&r50, &lmk, &liv, &cache_dir) {
+            match NpuAuthEngine::load(&rec_candidate, &lmk, &liv, &cache_dir) {
                 Ok(e) => Some(e),
                 Err(err) => {
-                    eprintln!("faceid-authd: NPU engine unavailable ({err}), falling back to CPU MobileFaceNet");
+                    eprintln!("faceid-authd: NPU engine unavailable ({err}), falling back to CPU recognizer");
                     None
                 }
             }
@@ -287,7 +310,7 @@ fn verify_user(
             };
 
             // Layer 4: Attention-Aware (eyes open + looking at screen) on NPU
-            if cfg.attention_enabled {
+            if cfg.attention_enabled && cfg.attention_model != "disabled" {
                 if let Some(ref mut npu) = engines.npu {
                     if let Ok(att) = npu.check_attention(
                         &ir_frame.rgb,
@@ -360,7 +383,7 @@ fn verify_user(
                     rgb_det_thresh,
                 )? {
                     // Layer 5: RGB Anti-Spoofing (MiniFASNetV2) on NPU
-                    if cfg.liveness_enabled {
+                    if cfg.liveness_enabled && cfg.liveness_model != "disabled" {
                         if let Some(ref mut npu) = engines.npu {
                             if let Ok(liv) = npu.check_liveness_rgb(
                                 &rgb_frame.rgb,
@@ -505,7 +528,7 @@ fn verify_user(
                 rgb_frame.height,
                 0.55,
             )? {
-                if cfg.attention_enabled {
+                if cfg.attention_enabled && cfg.attention_model != "disabled" {
                     if let Some(ref mut npu) = engines.npu {
                         if let Ok(att) = npu.check_attention(
                             &rgb_frame.rgb,
@@ -526,7 +549,7 @@ fn verify_user(
                         }
                     }
                 }
-                if cfg.liveness_enabled {
+                if cfg.liveness_enabled && cfg.liveness_model != "disabled" {
                     if let Some(ref mut npu) = engines.npu {
                         if let Ok(liv) = npu.check_liveness_rgb(
                             &rgb_frame.rgb,
@@ -1208,12 +1231,231 @@ fn cli_status(cfg: &Config, username: Option<&str>) {
     }
 }
 
+struct ModelSpec {
+    role: &'static str,
+    filename: &'static str,
+    size_hint: &'static str,
+    url: &'static str,
+}
+
+const MODEL_CATALOG: &[ModelSpec] = &[
+    ModelSpec {
+        role: "detector",
+        filename: "det_500m.onnx",
+        size_hint: "2.5 MB",
+        url: "https://huggingface.co/immich-app/buffalo_s/resolve/main/detection/model.onnx",
+    },
+    ModelSpec {
+        role: "detector",
+        filename: "det_2.5g.onnx",
+        size_hint: "3.3 MB",
+        url: "https://huggingface.co/immich-app/buffalo_m/resolve/main/detection/model.onnx",
+    },
+    ModelSpec {
+        role: "detector",
+        filename: "det_10g.onnx",
+        size_hint: "16.9 MB",
+        url: "https://huggingface.co/immich-app/buffalo_l/resolve/main/detection/model.onnx",
+    },
+    ModelSpec {
+        role: "recognizer",
+        filename: "w600k_r50.onnx",
+        size_hint: "167 MB",
+        url: "https://huggingface.co/immich-app/buffalo_l/resolve/main/recognition/model.onnx",
+    },
+    ModelSpec {
+        role: "recognizer",
+        filename: "w600k_mbf.onnx",
+        size_hint: "13 MB",
+        url: "https://huggingface.co/immich-app/buffalo_s/resolve/main/recognition/model.onnx",
+    },
+    ModelSpec {
+        role: "recognizer",
+        filename: "glintr100.onnx",
+        size_hint: "249 MB",
+        url: "https://huggingface.co/immich-app/antelopev2/resolve/main/recognition/model.onnx",
+    },
+    ModelSpec {
+        role: "attention",
+        filename: "2d106det.onnx",
+        size_hint: "4.8 MB",
+        url: "https://huggingface.co/public-data/insightface/resolve/main/models/buffalo_l/2d106det.onnx",
+    },
+    ModelSpec {
+        role: "liveness",
+        filename: "minifasnet_v2.onnx",
+        size_hint: "1.7 MB",
+        url: "https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV2.onnx",
+    },
+];
+
+fn find_model_spec(filename: &str) -> Option<&'static ModelSpec> {
+    MODEL_CATALOG.iter().find(|m| m.filename == filename)
+}
+
+fn download_model(models_dir: &str, filename: &str) -> Result<(), String> {
+    if filename == "disabled" {
+        return Ok(());
+    }
+    let spec = find_model_spec(filename)
+        .ok_or_else(|| format!("unknown model candidate '{filename}'"))?;
+    let dir = models_dir.trim_end_matches('/');
+    std::fs::create_dir_all(dir).map_err(|e| format!("failed to create {dir}: {e}"))?;
+    let dest = format!("{dir}/{filename}");
+    if Path::new(&dest).exists() {
+        let len = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+        if len > 100_000 {
+            println!("SKIP {filename} (already installed, {:.1} MB)", len as f64 / 1_048_576.0);
+            return Ok(());
+        }
+    }
+    let tmp = format!("{dest}.part");
+    println!("DOWNLOAD {filename} ({}) <- {}", spec.size_hint, spec.url);
+    let st = Command::new("/usr/bin/curl")
+        .args(["-fL", "--retry", "2", "--connect-timeout", "15", "-o", &tmp, spec.url])
+        .status()
+        .map_err(|e| format!("failed to invoke curl: {e}"))?;
+    if !st.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("curl failed downloading {filename}"));
+    }
+    let len = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    if len < 100_000 {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("downloaded {filename} is unexpectedly small ({len} bytes)"));
+    }
+    let _ = Command::new("/usr/bin/chmod").args(["0644", &tmp]).status();
+    std::fs::rename(&tmp, &dest).map_err(|e| format!("rename failed: {e}"))?;
+    println!("INSTALLED {filename} ({:.1} MB)", len as f64 / 1_048_576.0);
+    Ok(())
+}
+
+fn update_models_in_config(
+    cfg_path: &str,
+    detector: &str,
+    recognizer: &str,
+    attention: &str,
+    liveness: &str,
+) -> Result<(), String> {
+    if let Some(parent) = Path::new(cfg_path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let existing = std::fs::read_to_string(cfg_path).unwrap_or_default();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_models_section = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_models_section = trimmed.eq_ignore_ascii_case("[models]");
+            if in_models_section {
+                continue;
+            }
+        }
+        if in_models_section {
+            continue;
+        }
+        out_lines.push(line.to_string());
+    }
+    while out_lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        out_lines.pop();
+    }
+    if !out_lines.is_empty() {
+        out_lines.push(String::new());
+    }
+    out_lines.push("[models]".to_string());
+    out_lines.push(format!("detector = \"{detector}\""));
+    out_lines.push(format!("recognizer = \"{recognizer}\""));
+    out_lines.push(format!("attention = \"{attention}\""));
+    out_lines.push(format!("liveness = \"{liveness}\""));
+    out_lines.push(String::new());
+
+    std::fs::write(cfg_path, out_lines.join("\n"))
+        .map_err(|e| format!("failed to write {cfg_path}: {e}"))?;
+    println!("SAVED [models] to {cfg_path}");
+    Ok(())
+}
+
+fn cli_models(cfg: &Config, cfg_path: &str, args: &[String]) -> Result<(), String> {
+    let sub = args.get(2).map(|s| s.as_str()).unwrap_or("list");
+    let dir = cfg.models_dir.trim_end_matches('/');
+    match sub {
+        "list" => {
+            println!("Models directory: {dir}");
+            println!(
+                "Selected: detector={} recognizer={} attention={} liveness={}",
+                cfg.detector_model, cfg.recognizer_model, cfg.attention_model, cfg.liveness_model
+            );
+            for m in MODEL_CATALOG {
+                let p = format!("{dir}/{}", m.filename);
+                let status = if let Ok(meta) = std::fs::metadata(&p) {
+                    format!("INSTALLED ({:.1} MB)", meta.len() as f64 / 1_048_576.0)
+                } else {
+                    format!("missing ({})", m.size_hint)
+                };
+                println!("  [{:<10}] {:<20} {}", m.role, m.filename, status);
+            }
+            Ok(())
+        }
+        "download" => {
+            let name = args.get(3).ok_or("usage: faceid-authd models download <filename>")?;
+            download_model(&cfg.models_dir, name)
+        }
+        "download-selected" => {
+            for m in [
+                cfg.detector_model.as_str(),
+                cfg.recognizer_model.as_str(),
+                cfg.attention_model.as_str(),
+                cfg.liveness_model.as_str(),
+            ] {
+                download_model(&cfg.models_dir, m)?;
+            }
+            Ok(())
+        }
+        "apply" => {
+            let det = args.get(3).ok_or("usage: faceid-authd models apply <det> <rec> <att> <liv>")?;
+            let rec = args.get(4).ok_or("missing recognizer")?;
+            let att = args.get(5).ok_or("missing attention")?;
+            let liv = args.get(6).ok_or("missing liveness")?;
+            for (role, val) in [("detector", det.as_str()), ("recognizer", rec.as_str())] {
+                let spec = find_model_spec(val)
+                    .ok_or_else(|| format!("unknown {role} model '{val}'"))?;
+                if spec.role != role {
+                    return Err(format!("'{val}' is not a {role} model"));
+                }
+            }
+            for (role, val) in [("attention", att.as_str()), ("liveness", liv.as_str())] {
+                if val != "disabled" {
+                    let spec = find_model_spec(val)
+                        .ok_or_else(|| format!("unknown {role} model '{val}'"))?;
+                    if spec.role != role {
+                        return Err(format!("'{val}' is not a {role} model"));
+                    }
+                }
+            }
+
+            download_model(&cfg.models_dir, det)?;
+            download_model(&cfg.models_dir, rec)?;
+            download_model(&cfg.models_dir, att)?;
+            download_model(&cfg.models_dir, liv)?;
+            update_models_in_config(cfg_path, det, rec, att, liv)?;
+
+            let _ = Command::new("/usr/bin/systemctl")
+                .args(["try-restart", "faceid-auth.service"])
+                .status();
+            println!("APPLIED detector={det} recognizer={rec} attention={att} liveness={liv}");
+            Ok(())
+        }
+        _ => Err("usage: faceid-authd models <list|download <file>|download-selected|apply <det> <rec> <att> <liv>>".to_string()),
+    }
+}
+
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  faceid-authd serve                    (persistent systemd socket daemon, Accept=no)");
     eprintln!("  faceid-authd                          (one-shot systemd socket daemon, Accept=yes)");
     eprintln!("  faceid-authd detect                   (probe IR/RGB/NPU/TPM2 hardware)");
     eprintln!("  faceid-authd probe                    (live NPU Attention + MiniFASNetV2 probe)");
+    eprintln!("  faceid-authd models <list|download|download-selected|apply>");
     eprintln!("  faceid-authd enroll <user> [both|ir|rgb] [count]");
     eprintln!("  faceid-authd test <user>");
     eprintln!("  faceid-authd revoke <user>            (delete & revoke user BioHash template)");
@@ -1237,6 +1479,7 @@ fn main() {
             Ok(())
         }
         "probe" => cli_probe(&cfg),
+        "models" => cli_models(&cfg, &cfg_path, &args),
         "enroll" => {
             let Some(user) = args.get(2) else {
                 print_usage();
