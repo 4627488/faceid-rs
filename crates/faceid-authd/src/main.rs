@@ -4,6 +4,8 @@
 //! to keep Intel NPU models warm across unlocks, or run without arguments for `Accept=yes` sockets.
 //! CLI subcommands: `detect`, `enroll`, `test`, `probe`, `revoke`, `status`.
 
+mod meta_history;
+
 use std::ffi::{c_int, c_uint, c_void};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -440,7 +442,12 @@ fn verify_user(
                                     rgb_sim,
                                     now,
                                 ) {
-                                vault.save(username, bank).is_ok()
+                                if vault.save(username, bank).is_ok() {
+                                    meta_history::write_user_meta(&cfg.vault_dir, username, bank);
+                                    true
+                                } else {
+                                    false
+                                }
                             } else {
                                 false
                             };
@@ -921,6 +928,18 @@ fn handle_socket_client(
             };
             match verify_user(&cfg_face, eng, vault.as_ref(), &user_face, &mut bank, true, &s) {
                 Ok(out) if out.passed => {
+                    meta_history::append_history(
+                        &cfg_face.vault_dir,
+                        &user_face,
+                        true,
+                        out.mode,
+                        out.ir_sim,
+                        out.rgb_sim,
+                        out.ear,
+                        out.liveness,
+                        out.skew_ms,
+                        out.learned,
+                    );
                     let mut guard = w.lock().unwrap();
                     if guard.is_none() {
                         *guard = Some(format!(
@@ -931,6 +950,18 @@ fn handle_socket_client(
                     s.store(true, Ordering::Release);
                 }
                 Ok(out) => {
+                    meta_history::append_history(
+                        &cfg_face.vault_dir,
+                        &user_face,
+                        false,
+                        out.mode,
+                        out.ir_sim,
+                        out.rgb_sim,
+                        out.ear,
+                        out.liveness,
+                        out.skew_ms,
+                        false,
+                    );
                     eprintln!(
                         "faceid-authd: face not matched for {user_face} (IR_bh={:.3}, RGB_bh={:.3}, EAR={:.2}, live={:.2})",
                         out.ir_sim, out.rgb_sim, out.ear, out.liveness
@@ -1032,32 +1063,37 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
             && Instant::now() < deadline
         {
             let mut got_ir = None;
+            let mut preview_ir: Option<(Vec<u8>, usize, usize, Option<FaceDetection>)> = None;
             if let Some(ref mut ir) = ir_opt {
-                if collected_ir.len() < target_ir {
-                    ir.trigger_emitter_if_ready();
-                    if let Some(frame) = ir.read_frame(300) {
-                        if !ir.has_active_emitter() || frame.metric >= ir.min_illuminated_span() {
-                            if last_cap.elapsed() >= Duration::from_millis(350) {
-                                if let Some((det, _, mut emb)) = engines.detect_and_encode_best(
-                                    &frame.rgb,
-                                    frame.width,
-                                    frame.height,
-                                    0.55,
-                                )? {
-                                    let hash = compute_biohash(&emb, &bank.salt);
-                                    zeroize_f32(&mut emb);
-                                    got_ir = Some((det.score, hash));
-                                }
-                            }
+                ir.trigger_emitter_if_ready();
+                if let Some(frame) = ir.read_frame(300) {
+                    let lit = !ir.has_active_emitter() || frame.metric >= ir.min_illuminated_span();
+                    let mut ir_det_opt = None;
+                    if lit && collected_ir.len() < target_ir && last_cap.elapsed() >= Duration::from_millis(350) {
+                        if let Some((det, _, mut emb)) = engines.detect_and_encode_best(
+                            &frame.rgb,
+                            frame.width,
+                            frame.height,
+                            0.55,
+                        )? {
+                            let hash = compute_biohash(&emb, &bank.salt);
+                            zeroize_f32(&mut emb);
+                            ir_det_opt = Some(det.clone());
+                            got_ir = Some((det.score, hash));
                         }
+                    }
+                    if lit {
+                        preview_ir = Some((frame.rgb, frame.width, frame.height, ir_det_opt));
                     }
                 }
             }
 
             let mut got_rgb = None;
+            let mut preview_rgb: Option<(Vec<u8>, usize, usize, Option<FaceDetection>)> = None;
             if let Some(ref rgb) = rgb_opt {
-                if collected_rgb.len() < target_rgb && last_cap.elapsed() >= Duration::from_millis(350) {
-                    if let Some(frame) = rgb.latest_frame() {
+                if let Some(frame) = rgb.latest_frame() {
+                    let mut rgb_det_opt = None;
+                    if collected_rgb.len() < target_rgb && last_cap.elapsed() >= Duration::from_millis(350) {
                         let det_thresh = if frame.metric < 30.0 { 0.45 } else { 0.55 };
                         if let Some((det, _, mut emb)) = engines.detect_and_encode_best(
                             &frame.rgb,
@@ -1067,10 +1103,19 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                         )? {
                             let hash = compute_biohash(&emb, &bank.salt);
                             zeroize_f32(&mut emb);
+                            rgb_det_opt = Some(det.clone());
                             got_rgb = Some((det.score, hash));
                         }
                     }
+                    preview_rgb = Some((frame.rgb, frame.width, frame.height, rgb_det_opt));
                 }
+            }
+
+            if preview_rgb.is_some() || preview_ir.is_some() {
+                meta_history::write_preview_frame(
+                    preview_rgb.as_ref().map(|(b, w, h, d)| (b.as_slice(), *w, *h, d.as_ref())),
+                    preview_ir.as_ref().map(|(b, w, h, d)| (b.as_slice(), *w, *h, d.as_ref())),
+                );
             }
 
             if got_ir.is_some() || got_rgb.is_some() {
@@ -1194,7 +1239,9 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
         return Err("sensor must be 'both', 'ir', or 'rgb'".to_string());
     }
 
+    meta_history::clear_preview_frame();
     vault.save(username, &bank)?;
+    meta_history::write_user_meta(&cfg.vault_dir, username, &bank);
     println!(
         "DONE {sensor} user={username} vault={} ir_anchor={} rgb_anchor={}",
         vault.backend_name(),
@@ -1202,6 +1249,81 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
         bank.rgb_anchor.len()
     );
     Ok(())
+}
+
+fn cli_templates(cfg: &Config, args: &[String]) -> Result<(), String> {
+    let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
+    let user = args.get(3).ok_or("usage: faceid-authd templates <sync-meta|delete> <user> ...")?;
+    validate_username(user)?;
+    let vault = open_vault(cfg);
+    match sub {
+        "sync-meta" => {
+            let bank = vault.load(user, false)?;
+            meta_history::write_user_meta(&cfg.vault_dir, user, &bank);
+            println!(
+                "SYNCED meta for '{user}': ir_anchor={} rgb_anchor={} ir_adaptive={} rgb_adaptive={}",
+                bank.ir_anchor.len(),
+                bank.rgb_anchor.len(),
+                bank.ir_adaptive.len(),
+                bank.rgb_adaptive.len()
+            );
+            Ok(())
+        }
+        "delete" => {
+            let kind = args.get(4).map(|s| s.as_str()).unwrap_or("anchor");
+            let idx: usize = args
+                .get(5)
+                .and_then(|s| s.parse().ok())
+                .ok_or("usage: faceid-authd templates delete <user> <anchor|adaptive> <index>")?;
+            let mut bank = vault.load(user, false)?;
+            match kind {
+                "anchor" => {
+                    let mut removed = false;
+                    if idx < bank.ir_anchor.len() {
+                        bank.ir_anchor.remove(idx);
+                        removed = true;
+                    }
+                    if idx < bank.rgb_anchor.len() {
+                        bank.rgb_anchor.remove(idx);
+                        removed = true;
+                    }
+                    if !removed {
+                        return Err(format!("anchor index {idx} out of range"));
+                    }
+                }
+                "adaptive" => {
+                    let mut removed = false;
+                    if idx < bank.ir_adaptive.len() {
+                        bank.ir_adaptive.remove(idx);
+                        removed = true;
+                    }
+                    if idx < bank.rgb_adaptive.len() {
+                        bank.rgb_adaptive.remove(idx);
+                        removed = true;
+                    }
+                    if !removed {
+                        return Err(format!("adaptive index {idx} out of range"));
+                    }
+                }
+                _ => return Err("kind must be 'anchor' or 'adaptive'".to_string()),
+            }
+            if bank.ir_anchor.is_empty() && bank.rgb_anchor.is_empty() {
+                vault.revoke(user)?;
+                meta_history::remove_user_meta(&cfg.vault_dir, user);
+                println!("DELETED last template -> revoked vault for '{user}'");
+            } else {
+                vault.save(user, &bank)?;
+                meta_history::write_user_meta(&cfg.vault_dir, user, &bank);
+                println!(
+                    "DELETED {kind}[{idx}] for '{user}' (remaining ir_anchor={} rgb_anchor={})",
+                    bank.ir_anchor.len(),
+                    bank.rgb_anchor.len()
+                );
+            }
+            Ok(())
+        }
+        _ => Err("usage: faceid-authd templates <sync-meta <user> | delete <user> <anchor|adaptive> <index>>".to_string()),
+    }
 }
 
 fn cli_test(cfg: &Config, username: &str) -> Result<(), String> {
@@ -1212,6 +1334,18 @@ fn cli_test(cfg: &Config, username: &str) -> Result<(), String> {
     let stop = AtomicBool::new(false);
     let t0 = Instant::now();
     let out = verify_user(cfg, &mut engines, vault.as_ref(), username, &mut bank, true, &stop)?;
+    meta_history::append_history(
+        &cfg.vault_dir,
+        username,
+        out.passed,
+        out.mode,
+        out.ir_sim,
+        out.rgb_sim,
+        out.ear,
+        out.liveness,
+        out.skew_ms,
+        out.learned,
+    );
     println!(
         "RESULT {} mode={} elapsed={:.2}s IR_bh={:.3} RGB_bh={:.3} EAR={:.2} live={:.2} skew={:.0}ms learned={}",
         if out.passed { "OK" } else { "FAIL" },
@@ -1720,8 +1854,17 @@ fn main() {
                 std::process::exit(2);
             };
             open_vault(&cfg).revoke(user).map(|()| {
+                meta_history::remove_user_meta(&cfg.vault_dir, user);
                 println!("REVOKED BioHash template for user '{user}'");
             })
+        }
+        "templates" => cli_templates(&cfg, &args),
+        "history" => {
+            if args.get(2).map(|s| s.as_str()) == Some("clear") {
+                meta_history::clear_history(&cfg.vault_dir).map(|()| println!("HISTORY CLEARED"))
+            } else {
+                Err("usage: faceid-authd history clear".to_string())
+            }
         }
         "status" => {
             cli_status(&cfg, args.get(2).map(|s| s.as_str()));

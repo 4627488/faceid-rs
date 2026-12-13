@@ -1,5 +1,7 @@
 //! Lightweight zero-dependency internationalization (i18n) for `faceid-panel`.
-//! Automatically detects `FACEID_LANG`, `LC_ALL`, `LC_MESSAGES`, and `LANG`.
+//! Priority: `~/.config/faceid-panel/lang` > `FACEID_LANG` > `LC_ALL` > `LC_MESSAGES` > `LANGUAGE` > `LANG`.
+
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -11,11 +13,12 @@ pub enum Lang {
 pub struct Strings {
     pub app_title: &'static str,
     pub refresh_tooltip: &'static str,
-    pub tab_overview: &'static str,
-    pub tab_wizard: &'static str,
+    pub tab_faces: &'static str,
+    pub tab_history: &'static str,
+    pub tab_settings: &'static str,
 
+    // Tab 1: Faces & Live Preview
     pub grp_status_title: &'static str,
-    pub grp_status_desc: &'static str,
     pub row_daemon_title: &'static str,
     pub row_npu_title: &'static str,
     pub row_vault_title: &'static str,
@@ -32,26 +35,56 @@ pub struct Strings {
     pub vault_enrolled: &'static str,
     pub vault_not_enrolled: &'static str,
 
-    pub grp_bio_title: &'static str,
-    pub row_enroll_title: &'static str,
-    pub row_enroll_sub: &'static str,
+    pub grp_preview_title: &'static str,
+    pub grp_preview_desc: &'static str,
+    pub preview_idle_hint: &'static str,
+    pub preview_enrolling_hint: &'static str,
     pub btn_enroll: &'static str,
-    pub row_test_title: &'static str,
-    pub row_test_sub: &'static str,
     pub btn_test: &'static str,
-    pub row_probe_title: &'static str,
-    pub row_probe_sub: &'static str,
     pub btn_probe: &'static str,
 
-    pub grp_maint_title: &'static str,
-    pub row_restart_title: &'static str,
-    pub row_restart_sub: &'static str,
-    pub btn_restart: &'static str,
+    pub grp_enrolled_title: &'static str,
+    pub grp_enrolled_desc: &'static str,
+    pub face_item_prefix: &'static str,
+    pub adaptive_item_prefix: &'static str,
+    pub enrolled_at_prefix: &'static str,
+    pub dual_sensor_tag: &'static str,
+    pub single_sensor_tag: &'static str,
+    pub btn_delete: &'static str,
+    pub empty_faces_title: &'static str,
+    pub empty_faces_sub: &'static str,
     pub row_revoke_title: &'static str,
     pub row_revoke_sub: &'static str,
     pub btn_revoke: &'static str,
 
-    // Setup & Model Wizard tab
+    // Tab 2: Unlock History
+    pub grp_history_title: &'static str,
+    pub grp_history_desc: &'static str,
+    pub row_clear_hist_title: &'static str,
+    pub row_clear_hist_sub: &'static str,
+    pub btn_clear_hist: &'static str,
+    pub empty_hist_title: &'static str,
+    pub empty_hist_sub: &'static str,
+    pub hist_ok: &'static str,
+    pub hist_fail: &'static str,
+    pub hist_learned: &'static str,
+    pub mode_5layer: &'static str,
+    pub mode_dark_ir: &'static str,
+    pub mode_ir_only: &'static str,
+    pub mode_rgb_only: &'static str,
+    pub mode_nomatch: &'static str,
+
+    // Tab 3: Models & Settings
+    pub grp_pref_title: &'static str,
+    pub row_lang_title: &'static str,
+    pub row_lang_sub: &'static str,
+    pub btn_save_lang: &'static str,
+    pub toast_lang_saved: &'static str,
+    pub row_thresh_title: &'static str,
+    pub row_restart_title: &'static str,
+    pub row_restart_sub: &'static str,
+    pub btn_restart: &'static str,
+
     pub grp_models_title: &'static str,
     pub grp_models_desc: &'static str,
     pub row_model_status_title: &'static str,
@@ -69,18 +102,9 @@ pub struct Strings {
     pub row_list_models_title: &'static str,
     pub row_list_models_sub: &'static str,
     pub btn_list_models: &'static str,
-
-    pub grp_steps_title: &'static str,
-    pub grp_steps_desc: &'static str,
-    pub row_step1_title: &'static str,
-    pub row_step1_sub: &'static str,
-    pub btn_step1: &'static str,
-    pub row_step2_title: &'static str,
-    pub row_step2_sub: &'static str,
-    pub btn_step2: &'static str,
-    pub row_step3_title: &'static str,
-    pub row_step3_sub: &'static str,
-    pub btn_step3: &'static str,
+    pub row_detect_title: &'static str,
+    pub row_detect_sub: &'static str,
+    pub btn_detect: &'static str,
 
     pub models_ready_fmt: &'static str,
     pub models_missing_fmt: &'static str,
@@ -95,6 +119,8 @@ pub struct Strings {
     pub act_list_models: &'static str,
     pub act_restart: &'static str,
     pub act_revoke: &'static str,
+    pub act_delete_face: &'static str,
+    pub act_clear_hist: &'static str,
     pub toast_ok_suffix: &'static str,
     pub toast_fail_suffix: &'static str,
     pub toast_launch_err: &'static str,
@@ -102,12 +128,12 @@ pub struct Strings {
 
 const EN: Strings = Strings {
     app_title: "Face ID",
-    refresh_tooltip: "Refresh Status",
-    tab_overview: "Overview",
-    tab_wizard: "Setup & Models",
+    refresh_tooltip: "Refresh",
+    tab_faces: "Faces",
+    tab_history: "Unlock History",
+    tab_settings: "Models & Settings",
 
-    grp_status_title: "Hardware &amp; Security Status",
-    grp_status_desc: "5-Layer Protection: Active IR + Simultaneous RGB + ResNet50 NPU + Attention-Aware + MiniFASNetV2 + TPM 2.0 BioHash",
+    grp_status_title: "Security Status",
     row_daemon_title: "Authentication Daemon",
     row_npu_title: "Intel NPU 5-Layer Engine",
     row_vault_title: "TPM 2.0 BioHash Vault",
@@ -118,36 +144,65 @@ const EN: Strings = Strings {
     npu_cpu_fallback: "CPU fallback — SCRFD + MobileFaceNet ArcFace",
     daemon_fmt_service: "service",
     daemon_fmt_socket: "socket",
-    vault_tpm_sealed: "Sealed (systemd-creds)",
+    vault_tpm_sealed: "TPM 2.0 Sealed",
     vault_host_key: "Host Key",
     vault_user: "User",
-    vault_enrolled: "Enrolled (BioHash)",
+    vault_enrolled: "Enrolled",
     vault_not_enrolled: "Not enrolled",
 
-    grp_bio_title: "Biometric Enrollment &amp; Verification",
-    row_enroll_title: "Enroll Face (IR + RGB Simultaneous)",
-    row_enroll_sub: "Capture synchronized IR &amp; RGB anchors in one pass and seal to TPM 2.0",
-    btn_enroll: "Enroll Face",
-    row_test_title: "Test Live Unlock",
-    row_test_sub: "Verify full 5-layer NPU recognition, EAR attention, and MiniFASNetV2 liveness",
-    btn_test: "Run Test",
-    row_probe_title: "Probe NPU &amp; Sensors",
-    row_probe_sub: "Inspect live Eye Aspect Ratio (EAR), head yaw, and anti-spoofing score",
-    btn_probe: "Probe",
+    grp_preview_title: "Live Dual-Camera Enrollment",
+    grp_preview_desc: "Left: RGB Camera (Green Box) · Right: 850nm IR Camera (Cyan Box)",
+    preview_idle_hint: "Click 'Enroll Face' to start live dual-camera preview & capture",
+    preview_enrolling_hint: "Look directly at the camera — capturing synchronized IR + RGB frames...",
+    btn_enroll: "Enroll New Face",
+    btn_test: "Test Live Unlock",
+    btn_probe: "Probe Sensors",
 
-    grp_maint_title: "Daemon &amp; Maintenance",
+    grp_enrolled_title: "Enrolled Faces",
+    grp_enrolled_desc: "Each face stores irreversible 512-bit BioHash anchors sealed in TPM 2.0.",
+    face_item_prefix: "Face",
+    adaptive_item_prefix: "Adaptive Sample",
+    enrolled_at_prefix: "Enrolled",
+    dual_sensor_tag: "IR + RGB Dual Anchor",
+    single_sensor_tag: "Single-Sensor Anchor",
+    btn_delete: "Delete",
+    empty_faces_title: "No Enrolled Faces Yet",
+    empty_faces_sub: "Click 'Enroll New Face' above to register your face.",
+    row_revoke_title: "Revoke All BioHash Templates",
+    row_revoke_sub: "Permanently shred &amp; delete all TPM-sealed templates for current user",
+    btn_revoke: "Revoke All",
+
+    grp_history_title: "Recent Unlock History &amp; Scores",
+    grp_history_desc: "Records every unlock attempt with IR/RGB BioHash score, Eye Aspect Ratio (EAR), and liveness probability.",
+    row_clear_hist_title: "Clear Unlock History",
+    row_clear_hist_sub: "Remove all logged unlock events from /var/lib/faceid-rs/history.jsonl",
+    btn_clear_hist: "Clear History",
+    empty_hist_title: "No Unlock Records Yet",
+    empty_hist_sub: "Lock your screen or click 'Test Live Unlock' to record scores here.",
+    hist_ok: "Unlocked",
+    hist_fail: "Denied",
+    hist_learned: "Learned",
+    mode_5layer: "5-Layer NPU IR+RGB",
+    mode_dark_ir: "Dark-Room Active IR",
+    mode_ir_only: "IR Only",
+    mode_rgb_only: "RGB Only",
+    mode_nomatch: "No Match",
+
+    grp_pref_title: "Preferences &amp; Security Policy",
+    row_lang_title: "Interface Language",
+    row_lang_sub: "Saved to ~/.config/faceid-panel/lang (reopen window to apply)",
+    btn_save_lang: "Apply",
+    toast_lang_saved: "Language saved — reopen Face ID panel to apply",
+    row_thresh_title: "Active Security Thresholds",
     row_restart_title: "Restart Face ID Daemon",
     row_restart_sub: "Reload NPU models and systemd socket listener",
     btn_restart: "Restart",
-    row_revoke_title: "Revoke All BioHash Templates",
-    row_revoke_sub: "Permanently shred &amp; delete TPM-sealed templates for current user",
-    btn_revoke: "Revoke",
 
     grp_models_title: "Model Candidates &amp; Downloader",
-    grp_models_desc: "Select models for each pipeline stage. Missing ONNX files are downloaded automatically to /usr/local/share/faceid-models.",
+    grp_models_desc: "Select models for each stage. Missing ONNX files download automatically.",
     row_model_status_title: "Selected Models Status",
     row_det_title: "Face Detector (SCRFD)",
-    row_det_sub: "Locates face bounding box &amp; 5 alignment keypoints",
+    row_det_sub: "Locates face bounding box &amp; 5 keypoints",
     row_rec_title: "Identity Recognizer (ArcFace 512D)",
     row_rec_sub: "Switching recognizer backbone requires re-enrolling your face",
     row_att_title: "Attention-Aware Gate (106-pt)",
@@ -155,37 +210,30 @@ const EN: Strings = Strings {
     row_liv_title: "RGB Anti-Spoofing (MiniFASNetV2)",
     row_liv_sub: "Rejects screens, photos, and mask seams on RGB frames",
     row_apply_title: "Save Selection &amp; Download Missing",
-    row_apply_sub: "Downloads any missing selected models, writes config.toml, and reloads daemon",
+    row_apply_sub: "Downloads missing models, writes config.toml, and reloads daemon",
     btn_apply_models: "Apply & Download",
     row_list_models_title: "Inspect Local Models",
-    row_list_models_sub: "Show installed status and file sizes in /usr/local/share/faceid-models",
+    row_list_models_sub: "Show installed models and sizes in /usr/local/share/faceid-models",
     btn_list_models: "List Models",
-
-    grp_steps_title: "Guided Setup Checklist",
-    grp_steps_desc: "Follow these 3 steps on a new machine to finish setup.",
-    row_step1_title: "Step 1 · Detect Hardware",
-    row_step1_sub: "Verify IR/RGB cameras, Intel NPU, and TPM 2.0 availability",
-    btn_step1: "Detect",
-    row_step2_title: "Step 2 · Simultaneous Face Enrollment",
-    row_step2_sub: "Capture IR + RGB anchors together and seal into TPM 2.0",
-    btn_step2: "Enroll Now",
-    row_step3_title: "Step 3 · Verify Live Unlock",
-    row_step3_sub: "Confirm 5-layer verification passes before enabling PAM lockscreen",
-    btn_step3: "Verify",
+    row_detect_title: "Hardware Detection",
+    row_detect_sub: "Probe IR/RGB cameras, Intel NPU, and TPM 2.0",
+    btn_detect: "Detect",
 
     models_ready_fmt: "All selected models installed",
     models_missing_fmt: "Missing",
 
-    log_ready: "Ready. Select an action above or switch to Setup & Models to configure and download ONNX models.\n",
+    log_ready: "Ready.\n",
 
     act_enroll: "Enroll Face (IR + RGB)",
     act_test: "Live Security Test",
-    act_probe: "Probe NPU & Sensors",
+    act_probe: "Probe Sensors",
     act_detect: "Hardware Detection",
     act_apply_models: "Apply & Download Models",
     act_list_models: "List Installed Models",
-    act_restart: "Restart Face ID Daemon",
-    act_revoke: "Revoke BioHash Templates",
+    act_restart: "Restart Daemon",
+    act_revoke: "Revoke All Templates",
+    act_delete_face: "Delete Face Template",
+    act_clear_hist: "Clear Unlock History",
     toast_ok_suffix: "succeeded",
     toast_fail_suffix: "failed or cancelled",
     toast_launch_err: "launch error",
@@ -193,12 +241,12 @@ const EN: Strings = Strings {
 
 const ZH_HANS: Strings = Strings {
     app_title: "面容识别",
-    refresh_tooltip: "刷新状态",
-    tab_overview: "概览",
-    tab_wizard: "安装向导与模型",
+    refresh_tooltip: "刷新",
+    tab_faces: "面容管理",
+    tab_history: "解锁记录",
+    tab_settings: "模型与设置",
 
-    grp_status_title: "硬件与安全状态",
-    grp_status_desc: "五层防护：主动红外 + 同步 RGB + ResNet50 NPU + 注视感知 + MiniFASNetV2 活体防伪 + TPM 2.0 BioHash",
+    grp_status_title: "安全状态总览",
     row_daemon_title: "认证守护进程",
     row_npu_title: "Intel NPU 五层引擎",
     row_vault_title: "TPM 2.0 生物保险库",
@@ -209,33 +257,62 @@ const ZH_HANS: Strings = Strings {
     npu_cpu_fallback: "CPU 回退模式 — SCRFD + MobileFaceNet ArcFace",
     daemon_fmt_service: "服务",
     daemon_fmt_socket: "套接字",
-    vault_tpm_sealed: "硬件密封 (systemd-creds)",
+    vault_tpm_sealed: "TPM 2.0 硬件密封",
     vault_host_key: "主机密钥",
     vault_user: "用户",
-    vault_enrolled: "已录入 (BioHash)",
+    vault_enrolled: "已录入",
     vault_not_enrolled: "未录入",
 
-    grp_bio_title: "面容录入与安全验证",
-    row_enroll_title: "录入面容（红外 + RGB 同步）",
-    row_enroll_sub: "一次同步采集红外与 RGB 锚点并密封存入 TPM 2.0",
-    btn_enroll: "录入面容",
-    row_test_title: "实时解锁测试",
-    row_test_sub: "完整验证五层 NPU 识别、睁眼注视感知与 MiniFASNetV2 活体检测",
-    btn_test: "开始测试",
-    row_probe_title: "检测 NPU 与传感器",
-    row_probe_sub: "实时查看眼部开合度 (EAR)、头部偏航角与防伪活体分数",
-    btn_probe: "实时检测",
+    grp_preview_title: "双摄实时预览与录入",
+    grp_preview_desc: "左侧：RGB 彩色摄像头（绿框） · 右侧：850nm 红外摄像头（青框）",
+    preview_idle_hint: "点击「录入新面容」开启双摄实时画面并同步采集",
+    preview_enrolling_hint: "请正视摄像头 — 正在同步采集红外 + RGB 面容锚点...",
+    btn_enroll: "录入新面容",
+    btn_test: "实时解锁测试",
+    btn_probe: "传感器探针",
 
-    grp_maint_title: "守护进程与维护",
+    grp_enrolled_title: "已录入面容",
+    grp_enrolled_desc: "每条记录仅保存不可逆的 512-bit BioHash，由 TPM 2.0 硬件加密存储。",
+    face_item_prefix: "人脸",
+    adaptive_item_prefix: "自学习样本",
+    enrolled_at_prefix: "录入时间",
+    dual_sensor_tag: "红外 + RGB 双摄锚点",
+    single_sensor_tag: "单摄锚点",
+    btn_delete: "删除",
+    empty_faces_title: "尚未录入任何面容",
+    empty_faces_sub: "点击上方「录入新面容」开始注册。",
+    row_revoke_title: "吊销全部生物模板",
+    row_revoke_sub: "永久粉碎并删除当前用户的全部 TPM 密封模板",
+    btn_revoke: "全部吊销",
+
+    grp_history_title: "最近解锁记录与打分",
+    grp_history_desc: "记录每次解锁的红外/RGB BioHash 分数、睁眼度 (EAR)、活体分数与双摄同步延迟。",
+    row_clear_hist_title: "清空解锁记录",
+    row_clear_hist_sub: "清空 /var/lib/faceid-rs/history.jsonl 中的全部历史记录",
+    btn_clear_hist: "清空记录",
+    empty_hist_title: "暂无解锁记录",
+    empty_hist_sub: "锁屏解锁或点击「实时解锁测试」后，打分记录会自动出现在这里。",
+    hist_ok: "解锁成功",
+    hist_fail: "未通过",
+    hist_learned: "已自学习",
+    mode_5layer: "五层 NPU 红外+RGB",
+    mode_dark_ir: "暗光主动红外",
+    mode_ir_only: "仅红外",
+    mode_rgb_only: "仅 RGB",
+    mode_nomatch: "未匹配",
+
+    grp_pref_title: "偏好与安全策略",
+    row_lang_title: "界面语言",
+    row_lang_sub: "保存至 ~/.config/faceid-panel/lang（重新打开窗口后生效）",
+    btn_save_lang: "保存",
+    toast_lang_saved: "语言设置已保存，重新打开面容管理窗口即可生效",
+    row_thresh_title: "当前安全阈值",
     row_restart_title: "重启面容守护进程",
     row_restart_sub: "重新加载 NPU 模型与 systemd 套接字监听",
     btn_restart: "重启服务",
-    row_revoke_title: "吊销全部生物模板",
-    row_revoke_sub: "永久粉碎并删除当前用户的 TPM 密封 BioHash 模板",
-    btn_revoke: "吊销模板",
 
     grp_models_title: "模型候选切换与下载",
-    grp_models_desc: "为每个识别阶段选择候选模型。缺失的 ONNX 模型会自动下载至 /usr/local/share/faceid-models。",
+    grp_models_desc: "为每个阶段选择候选模型，缺失的 ONNX 文件将自动下载。",
     row_model_status_title: "当前所选模型状态",
     row_det_title: "人脸检测模型 (SCRFD)",
     row_det_sub: "定位人脸框与 5 点对齐关键点",
@@ -249,34 +326,27 @@ const ZH_HANS: Strings = Strings {
     row_apply_sub: "自动下载缺失模型、写入 config.toml 并热重载守护进程",
     btn_apply_models: "应用并下载",
     row_list_models_title: "查看本地已安装模型",
-    row_list_models_sub: "检查 /usr/local/share/faceid-models 中各候选模型的状态与体积",
+    row_list_models_sub: "检查 /usr/local/share/faceid-models 中的模型状态与体积",
     btn_list_models: "查看模型",
-
-    grp_steps_title: "新手快速安装向导",
-    grp_steps_desc: "在新设备上按以下 3 步即可完成全部初始化。",
-    row_step1_title: "第 1 步 · 探测硬件环境",
-    row_step1_sub: "检查红外 / RGB 摄像头、Intel NPU 与 TPM 2.0 就绪状态",
-    btn_step1: "探测硬件",
-    row_step2_title: "第 2 步 · 红外 + RGB 同步录入",
-    row_step2_sub: "一次同步采集双摄面容并加密写入 TPM 2.0",
-    btn_step2: "立即录入",
-    row_step3_title: "第 3 步 · 验证五层解锁",
-    row_step3_sub: "确认识别与活体检测全部通过",
-    btn_step3: "开始验证",
+    row_detect_title: "探测硬件环境",
+    row_detect_sub: "检查红外 / RGB 摄像头、Intel NPU 与 TPM 2.0",
+    btn_detect: "探测硬件",
 
     models_ready_fmt: "所选模型已全部就绪",
     models_missing_fmt: "缺少模型",
 
-    log_ready: "就绪。点击上方操作或切换到「安装向导与模型」管理候选模型与下载。\n",
+    log_ready: "就绪。\n",
 
     act_enroll: "录入面容（红外 + RGB）",
-    act_test: "实时安全测试",
-    act_probe: "检测 NPU 与传感器",
+    act_test: "实时解锁测试",
+    act_probe: "传感器探针",
     act_detect: "硬件探测",
     act_apply_models: "应用并下载模型",
     act_list_models: "查看本地模型",
-    act_restart: "重启面容守护进程",
-    act_revoke: "吊销生物模板",
+    act_restart: "重启守护进程",
+    act_revoke: "吊销全部模板",
+    act_delete_face: "删除面容模板",
+    act_clear_hist: "清空解锁记录",
     toast_ok_suffix: "已完成",
     toast_fail_suffix: "失败或已取消",
     toast_launch_err: "启动失败",
@@ -284,12 +354,12 @@ const ZH_HANS: Strings = Strings {
 
 const ZH_HANT: Strings = Strings {
     app_title: "面容辨識",
-    refresh_tooltip: "重新整理狀態",
-    tab_overview: "概覽",
-    tab_wizard: "安裝精靈與模型",
+    refresh_tooltip: "重新整理",
+    tab_faces: "面容管理",
+    tab_history: "解鎖記錄",
+    tab_settings: "模型與設定",
 
-    grp_status_title: "硬體與安全狀態",
-    grp_status_desc: "五層防護：主動紅外 + 同步 RGB + ResNet50 NPU + 注視感知 + MiniFASNetV2 活體防偽 + TPM 2.0 BioHash",
+    grp_status_title: "安全狀態總覽",
     row_daemon_title: "認證守護程序",
     row_npu_title: "Intel NPU 五層引擎",
     row_vault_title: "TPM 2.0 生物保險庫",
@@ -300,33 +370,62 @@ const ZH_HANT: Strings = Strings {
     npu_cpu_fallback: "CPU 回退模式 — SCRFD + MobileFaceNet ArcFace",
     daemon_fmt_service: "服務",
     daemon_fmt_socket: "通訊端",
-    vault_tpm_sealed: "硬體密封 (systemd-creds)",
+    vault_tpm_sealed: "TPM 2.0 硬體密封",
     vault_host_key: "主機金鑰",
     vault_user: "使用者",
-    vault_enrolled: "已登錄 (BioHash)",
+    vault_enrolled: "已登錄",
     vault_not_enrolled: "未登錄",
 
-    grp_bio_title: "面容登錄與安全驗證",
-    row_enroll_title: "登錄面容（紅外 + RGB 同步）",
-    row_enroll_sub: "一次同步擷取紅外與 RGB 錨點並密封存入 TPM 2.0",
-    btn_enroll: "登錄面容",
-    row_test_title: "即時解鎖測試",
-    row_test_sub: "完整驗證五層 NPU 辨識、睜眼注視感知與 MiniFASNetV2 活體偵測",
-    btn_test: "開始測試",
-    row_probe_title: "偵測 NPU 與感測器",
-    row_probe_sub: "即時檢視眼部開合度 (EAR)、頭部偏航角與防偽活體分數",
-    btn_probe: "即時偵測",
+    grp_preview_title: "雙攝即時預覽與登錄",
+    grp_preview_desc: "左側：RGB 彩色攝影機（綠框） · 右側：850nm 紅外攝影機（青框）",
+    preview_idle_hint: "點選「登錄新面容」開啟雙攝即時畫面並同步擷取",
+    preview_enrolling_hint: "請正視攝影機 — 正在同步擷取紅外 + RGB 面容錨點...",
+    btn_enroll: "登錄新面容",
+    btn_test: "即時解鎖測試",
+    btn_probe: "感測器探針",
 
-    grp_maint_title: "守護程序與維護",
+    grp_enrolled_title: "已登錄面容",
+    grp_enrolled_desc: "每筆記錄僅儲存不可逆的 512-bit BioHash，由 TPM 2.0 硬體加密。",
+    face_item_prefix: "人臉",
+    adaptive_item_prefix: "自學習樣本",
+    enrolled_at_prefix: "登錄時間",
+    dual_sensor_tag: "紅外 + RGB 雙攝錨點",
+    single_sensor_tag: "單攝錨點",
+    btn_delete: "刪除",
+    empty_faces_title: "尚未登錄任何面容",
+    empty_faces_sub: "點選上方「登錄新面容」開始註冊。",
+    row_revoke_title: "撤銷全部生物範本",
+    row_revoke_sub: "永久粉碎並刪除目前使用者的全部 TPM 密封範本",
+    btn_revoke: "全部撤銷",
+
+    grp_history_title: "最近解鎖記錄與評分",
+    grp_history_desc: "記錄每次解鎖的紅外/RGB BioHash 分數、睜眼度 (EAR)、活體分數與同步延遲。",
+    row_clear_hist_title: "清空解鎖記錄",
+    row_clear_hist_sub: "清空 /var/lib/faceid-rs/history.jsonl 中的全部歷史記錄",
+    btn_clear_hist: "清空記錄",
+    empty_hist_title: "暫無解鎖記錄",
+    empty_hist_sub: "鎖屏解鎖或點選「即時解鎖測試」後，評分記錄會自動顯示於此。",
+    hist_ok: "解鎖成功",
+    hist_fail: "未通過",
+    hist_learned: "已自學習",
+    mode_5layer: "五層 NPU 紅外+RGB",
+    mode_dark_ir: "暗光主動紅外",
+    mode_ir_only: "僅紅外",
+    mode_rgb_only: "僅 RGB",
+    mode_nomatch: "未匹配",
+
+    grp_pref_title: "偏好與安全策略",
+    row_lang_title: "介面語言",
+    row_lang_sub: "儲存至 ~/.config/faceid-panel/lang（重新開啟視窗後生效）",
+    btn_save_lang: "儲存",
+    toast_lang_saved: "語言設定已儲存，重新開啟面容管理視窗即可生效",
+    row_thresh_title: "目前安全閾值",
     row_restart_title: "重新啟動面容守護程序",
     row_restart_sub: "重新載入 NPU 模型與 systemd 通訊端監聽",
     btn_restart: "重新啟動",
-    row_revoke_title: "撤銷全部生物範本",
-    row_revoke_sub: "永久粉碎並刪除目前使用者的 TPM 密封 BioHash 範本",
-    btn_revoke: "撤銷範本",
 
     grp_models_title: "模型候選切換與下載",
-    grp_models_desc: "為每個辨識階段選擇候選模型。缺少的 ONNX 模型會自動下載至 /usr/local/share/faceid-models。",
+    grp_models_desc: "為每個階段選擇候選模型，缺少的 ONNX 檔案會自動下載。",
     row_model_status_title: "目前所選模型狀態",
     row_det_title: "人臉偵測模型 (SCRFD)",
     row_det_sub: "定位人臉框與 5 點對齊關鍵點",
@@ -340,60 +439,87 @@ const ZH_HANT: Strings = Strings {
     row_apply_sub: "自動下載缺失模型、寫入 config.toml 並重載守護程序",
     btn_apply_models: "套用並下載",
     row_list_models_title: "檢視本機已安裝模型",
-    row_list_models_sub: "檢查 /usr/local/share/faceid-models 中各候選模型的狀態與大小",
+    row_list_models_sub: "檢查 /usr/local/share/faceid-models 中的模型狀態與大小",
     btn_list_models: "檢視模型",
-
-    grp_steps_title: "新手快速安裝精靈",
-    grp_steps_desc: "在新裝置上依以下 3 步驟即可完成初始化。",
-    row_step1_title: "步驟 1 · 偵測硬體環境",
-    row_step1_sub: "檢查紅外 / RGB 攝影機、Intel NPU 與 TPM 2.0 就緒狀態",
-    btn_step1: "偵測硬體",
-    row_step2_title: "步驟 2 · 紅外 + RGB 同步登錄",
-    row_step2_sub: "一次同步擷取雙攝面容並加密寫入 TPM 2.0",
-    btn_step2: "立即登錄",
-    row_step3_title: "步驟 3 · 驗證五層解鎖",
-    row_step3_sub: "確認辨識與活體偵測全部通過",
-    btn_step3: "開始驗證",
+    row_detect_title: "偵測硬體環境",
+    row_detect_sub: "檢查紅外 / RGB 攝影機、Intel NPU 與 TPM 2.0",
+    btn_detect: "偵測硬體",
 
     models_ready_fmt: "所選模型已全部就緒",
     models_missing_fmt: "缺少模型",
 
-    log_ready: "就緒。請點選上方操作或切換至「安裝精靈與模型」管理候選模型與下載。\n",
+    log_ready: "就緒。\n",
 
     act_enroll: "登錄面容（紅外 + RGB）",
-    act_test: "即時安全測試",
-    act_probe: "偵測 NPU 與感測器",
+    act_test: "即時解鎖測試",
+    act_probe: "感測器探針",
     act_detect: "硬體偵測",
     act_apply_models: "套用並下載模型",
     act_list_models: "檢視本機模型",
-    act_restart: "重新啟動面容守護程序",
-    act_revoke: "撤銷生物範本",
+    act_restart: "重新啟動守護程序",
+    act_revoke: "撤銷全部範本",
+    act_delete_face: "刪除面容範本",
+    act_clear_hist: "清空解鎖記錄",
     toast_ok_suffix: "已完成",
     toast_fail_suffix: "失敗或已取消",
     toast_launch_err: "啟動失敗",
 };
 
-pub fn detect_lang() -> Lang {
-    let raw = std::env::var("FACEID_LANG")
-        .or_else(|_| std::env::var("LC_ALL"))
-        .or_else(|_| std::env::var("LC_MESSAGES"))
-        .or_else(|_| std::env::var("LANG"))
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+pub fn lang_pref_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".config/faceid-panel/lang"))
+}
 
-    if raw.starts_with("zh_tw")
-        || raw.starts_with("zh-tw")
-        || raw.starts_with("zh_hk")
-        || raw.starts_with("zh-hk")
-        || raw.starts_with("zh_mo")
-        || raw.contains("hant")
+pub fn read_saved_lang_pref() -> String {
+    lang_pref_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string())
+}
+
+pub fn save_lang_pref(code: &str) -> Result<(), String> {
+    let path = lang_pref_path().ok_or("HOME not set")?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&path, format!("{code}\n")).map_err(|e| format!("write failed: {e}"))
+}
+
+fn parse_lang_code(raw: &str) -> Lang {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.starts_with("zh_tw")
+        || s.starts_with("zh-tw")
+        || s.starts_with("zh_hk")
+        || s.starts_with("zh-hk")
+        || s.starts_with("zh_mo")
+        || s.contains("hant")
     {
         Lang::ZhHant
-    } else if raw.starts_with("zh") {
+    } else if s.starts_with("zh") {
         Lang::ZhHans
     } else {
         Lang::En
     }
+}
+
+pub fn detect_lang() -> Lang {
+    let pref = read_saved_lang_pref();
+    if pref != "auto" {
+        return parse_lang_code(&pref);
+    }
+    for var in ["FACEID_LANG", "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && trimmed != "C" && trimmed != "POSIX" {
+                return parse_lang_code(trimmed);
+            }
+        }
+    }
+    Lang::En
 }
 
 pub fn tr() -> &'static Strings {
@@ -416,5 +542,13 @@ mod tests {
             assert!(!s.btn_apply_models.is_empty());
             assert!(!s.log_ready.is_empty());
         }
+    }
+
+    #[test]
+    fn parses_chinese_locales() {
+        assert_eq!(parse_lang_code("zh_CN.UTF-8"), Lang::ZhHans);
+        assert_eq!(parse_lang_code("zh_CN:en_US"), Lang::ZhHans);
+        assert_eq!(parse_lang_code("zh_TW.UTF-8"), Lang::ZhHant);
+        assert_eq!(parse_lang_code("en_US.UTF-8"), Lang::En);
     }
 }

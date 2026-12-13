@@ -1,6 +1,11 @@
-//! Pure-Rust, zero-dependency, cross-desktop GTK4 + Libadwaita Face ID Control Panel & Setup Wizard.
+//! Pure-Rust, zero-dependency, cross-desktop GTK4 + Libadwaita Face ID Control Panel.
 //!
-//! Works natively across Hyprland, Sway, GNOME, KDE Plasma, XFCE, and any Wayland/X11 desktop.
+//! Features:
+//! - Tab 1 (Faces): Live dual-camera RGB + 850nm IR preview during enrollment, progress bar,
+//!   enrolled face list (Face 1, Face 2, ... + adaptive samples) with per-item delete & revoke.
+//! - Tab 2 (Unlock History): Chronological unlock log with IR/RGB BioHash scores, EAR, liveness, skew.
+//! - Tab 3 (Models & Settings): Language selector, active security thresholds, 4-stage ONNX model
+//!   candidate switcher & downloader, hardware detection, and daemon control.
 
 #[cfg(has_gtk4_adw)]
 mod gtk_ffi;
@@ -30,7 +35,20 @@ mod app {
     use std::thread;
 
     use crate::gtk_ffi::*;
-    use crate::i18n::tr;
+    use crate::i18n::{read_saved_lang_pref, save_lang_pref, tr};
+
+    const PREVIEW_W: i32 = 640;
+    const PREVIEW_H: i32 = 240;
+    const PREVIEW_BYTES: usize = (PREVIEW_W as usize) * (PREVIEW_H as usize) * 3;
+    const PREVIEW_PATH: &str = "/run/faceid-rs/preview.rgb";
+
+    const LANG_IDS: &[&str] = &["auto", "zh_CN", "zh_TW", "en"];
+    const LANG_LABELS: &[&str] = &[
+        "Auto / 自动跟随系统",
+        "简体中文 (zh_CN)",
+        "繁體中文 (zh_TW)",
+        "English (en)",
+    ];
 
     const DET_IDS: &[&str] = &["det_500m.onnx", "det_2.5g.onnx", "det_10g.onnx"];
     const DET_LABELS: &[&str] = &[
@@ -58,15 +76,40 @@ mod app {
         "disabled (Off)",
     ];
 
+    #[derive(Clone)]
+    struct FaceMeta {
+        ir_anchors: Vec<u64>,
+        rgb_anchors: Vec<u64>,
+        ir_adaptive: Vec<u64>,
+        rgb_adaptive: Vec<u64>,
+    }
+
+    #[derive(Clone)]
+    struct HistoryEntry {
+        ts: u64,
+        ok: bool,
+        mode: String,
+        ir: f32,
+        rgb: f32,
+        ear: f32,
+        live: f32,
+        skew: i64,
+        learned: bool,
+    }
+
     enum UiEvent {
         LogLine(String),
+        Progress(f64, String),
         Busy(bool),
         Toast(String),
-        StatusUpdated {
+        DataRefreshed {
             daemon: String,
             npu: String,
             vault: String,
             models_status: String,
+            thresholds: String,
+            meta: Option<FaceMeta>,
+            history: Vec<HistoryEntry>,
         },
     }
 
@@ -77,6 +120,12 @@ mod app {
         row_npu: *mut AdwActionRow,
         row_vault: *mut AdwActionRow,
         row_models_status: *mut AdwActionRow,
+        row_thresholds: *mut AdwActionRow,
+        picture: *mut GtkWidget,
+        progress_bar: *mut GtkWidget,
+        faces_list: *mut GtkWidget,
+        history_list: *mut GtkWidget,
+        combo_lang: *mut GtkWidget,
         combo_det: *mut GtkWidget,
         combo_rec: *mut GtkWidget,
         combo_att: *mut GtkWidget,
@@ -84,6 +133,7 @@ mod app {
         text_view: *mut GtkWidget,
         text_buf: *mut GtkTextBuffer,
         action_buttons: Vec<*mut GtkWidget>,
+        preview_active: bool,
         tx: Sender<UiEvent>,
         rx: Receiver<UiEvent>,
     }
@@ -106,48 +156,337 @@ mod app {
         }
     }
 
-    fn read_configured_models() -> (String, String, String, String) {
+    fn format_unix_ts(ts: u64) -> String {
+        if ts == 0 {
+            return "-".to_string();
+        }
+        Command::new("/usr/bin/date")
+            .args(["-d", &format!("@{ts}"), "+%Y-%m-%d %H:%M:%S"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ts.to_string())
+    }
+
+    fn parse_u64_array(json: &str, key: &str) -> Vec<u64> {
+        let needle = format!("\"{key}\"");
+        let Some(pos) = json.find(&needle) else { return Vec::new() };
+        let rest = &json[pos + needle.len()..];
+        let Some(lb) = rest.find('[') else { return Vec::new() };
+        let Some(rb) = rest[lb + 1..].find(']') else { return Vec::new() };
+        rest[lb + 1..lb + 1 + rb]
+            .split(',')
+            .filter_map(|t| t.trim().parse::<u64>().ok())
+            .collect()
+    }
+
+    fn read_face_meta(user: &str) -> Option<FaceMeta> {
+        let path = format!("/var/lib/faceid-rs/{user}.meta.json");
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(FaceMeta {
+            ir_anchors: parse_u64_array(&text, "ir_anchors"),
+            rgb_anchors: parse_u64_array(&text, "rgb_anchors"),
+            ir_adaptive: parse_u64_array(&text, "ir_adaptive"),
+            rgb_adaptive: parse_u64_array(&text, "rgb_adaptive"),
+        })
+    }
+
+    fn extract_json_val<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+        let needle = format!("\"{key}\":");
+        let pos = line.find(&needle)?;
+        let rest = line[pos + needle.len()..].trim_start();
+        if let Some(after_q) = rest.strip_prefix('"') {
+            let end = after_q.find('"')?;
+            Some(&after_q[..end])
+        } else {
+            let end = rest.find([',', '}']).unwrap_or(rest.len());
+            Some(rest[..end].trim())
+        }
+    }
+
+    fn read_history(user: &str) -> Vec<HistoryEntry> {
+        let Ok(text) = std::fs::read_to_string("/var/lib/faceid-rs/history.jsonl") else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for line in text.lines().rev() {
+            if entries.len() >= 40 {
+                break;
+            }
+            if let Some(u) = extract_json_val(line, "user") {
+                if u != user {
+                    continue;
+                }
+            }
+            let ts = extract_json_val(line, "ts").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let ok = extract_json_val(line, "ok") == Some("true");
+            let mode = extract_json_val(line, "mode").unwrap_or("unknown").to_string();
+            let ir = extract_json_val(line, "ir").and_then(|v| v.parse().ok()).unwrap_or(-1.0);
+            let rgb = extract_json_val(line, "rgb").and_then(|v| v.parse().ok()).unwrap_or(-1.0);
+            let ear = extract_json_val(line, "ear").and_then(|v| v.parse().ok()).unwrap_or(-1.0);
+            let live = extract_json_val(line, "live").and_then(|v| v.parse().ok()).unwrap_or(-1.0);
+            let skew = extract_json_val(line, "skew").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let learned = extract_json_val(line, "learned") == Some("true");
+            entries.push(HistoryEntry {
+                ts,
+                ok,
+                mode,
+                ir,
+                rgb,
+                ear,
+                live,
+                skew,
+                learned,
+            });
+        }
+        entries
+    }
+
+    fn read_configured_models_and_thresholds() -> ((String, String, String, String), String) {
         let mut det = "det_500m.onnx".to_string();
         let mut rec = "w600k_r50.onnx".to_string();
         let mut att = "2d106det.onnx".to_string();
         let mut liv = "minifasnet_v2.onnx".to_string();
+        let mut ir_t = "0.54".to_string();
+        let mut rgb_t = "0.58".to_string();
+        let mut dark_t = "0.64".to_string();
+        let mut ear_t = "0.26".to_string();
+        let mut live_t = "0.70".to_string();
 
-        let Ok(text) = std::fs::read_to_string("/etc/faceid-rs/config.toml") else {
-            return (det, rec, att, liv);
-        };
-        let mut in_models = false;
-        for line in text.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            if line.starts_with('[') && line.ends_with(']') {
-                in_models = line.eq_ignore_ascii_case("[models]");
-                continue;
-            }
-            if !in_models {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=') {
+        if let Ok(text) = std::fs::read_to_string("/etc/faceid-rs/config.toml") {
+            let mut section = String::new();
+            for line in text.lines() {
+                let line = line.split('#').next().unwrap_or("").trim();
+                if line.starts_with('[') && line.ends_with(']') {
+                    section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                    continue;
+                }
+                let Some((k, v)) = line.split_once('=') else { continue };
                 let k = k.trim();
                 let v = v.trim().trim_matches('"').trim_matches('\'');
-                match k {
-                    "detector" => det = v.to_string(),
-                    "recognizer" => rec = v.to_string(),
-                    "attention" => att = v.to_string(),
-                    "liveness" => liv = v.to_string(),
+                match (section.as_str(), k) {
+                    ("models", "detector") => det = v.to_string(),
+                    ("models", "recognizer") => rec = v.to_string(),
+                    ("models", "attention") => att = v.to_string(),
+                    ("models", "liveness") => liv = v.to_string(),
+                    ("matching", "ir_threshold") => ir_t = v.to_string(),
+                    ("matching", "rgb_threshold") => rgb_t = v.to_string(),
+                    ("matching", "dark_ir_threshold") => dark_t = v.to_string(),
+                    ("security", "attention_ear_min") => ear_t = v.to_string(),
+                    ("security", "liveness_min_prob") => live_t = v.to_string(),
                     _ => {}
                 }
             }
         }
-        (det, rec, att, liv)
+        let summary = format!("IR ≥ {ir_t}  ·  RGB ≥ {rgb_t}  ·  Dark IR ≥ {dark_t}  ·  EAR ≥ {ear_t}  ·  Live ≥ {live_t}");
+        ((det, rec, att, liv), summary)
     }
 
     fn index_of(slice: &[&str], val: &str) -> c_uint {
         slice.iter().position(|&x| x == val).unwrap_or(0) as c_uint
     }
 
+    fn make_placeholder_rgb() -> Vec<u8> {
+        let mut buf = vec![26u8; PREVIEW_BYTES];
+        let w = PREVIEW_W as usize;
+        let h = PREVIEW_H as usize;
+        let half = w / 2;
+        // Subtle gradient + center divider + target oval guides on both panels
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 3;
+                let base = 24u8 + ((y * 12) / h) as u8;
+                buf[idx] = base;
+                buf[idx + 1] = base + 2;
+                buf[idx + 2] = base + 6;
+            }
+            let mid = (y * w + half) * 3;
+            buf[mid] = 56;
+            buf[mid + 1] = 62;
+            buf[mid + 2] = 74;
+        }
+        // Subtle face guide oval on left (RGB) and right (IR)
+        for &(cx, color) in &[(half / 2, [60u8, 160, 100]), (half + half / 2, [70u8, 145, 190])] {
+            let cy = h / 2;
+            for deg in 0..360 {
+                let rad = (deg as f64).to_radians();
+                let px = (cx as f64 + 54.0 * rad.cos()).round() as usize;
+                let py = (cy as f64 + 72.0 * rad.sin()).round() as usize;
+                if px < w && py < h {
+                    let i = (py * w + px) * 3;
+                    buf[i] = color[0];
+                    buf[i + 1] = color[1];
+                    buf[i + 2] = color[2];
+                }
+            }
+        }
+        buf
+    }
+
+    unsafe fn set_picture_rgb(picture: *mut GtkWidget, rgb: &[u8]) {
+        if rgb.len() != PREVIEW_BYTES {
+            return;
+        }
+        unsafe {
+            let bytes = g_bytes_new(rgb.as_ptr().cast::<c_void>(), rgb.len());
+            let tex = gdk_memory_texture_new(
+                PREVIEW_W,
+                PREVIEW_H,
+                GDK_MEMORY_R8G8B8,
+                bytes,
+                (PREVIEW_W as usize) * 3,
+            );
+            gtk_picture_set_paintable(picture, tex);
+            g_object_unref(tex);
+            g_bytes_unref(bytes);
+        }
+    }
+
+    extern "C" fn preview_tick_cb(_data: *mut c_void) -> c_int {
+        UI.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(ui) = borrow.as_mut() else { return };
+            if let Ok(buf) = std::fs::read(PREVIEW_PATH) {
+                if buf.len() == PREVIEW_BYTES {
+                    unsafe { set_picture_rgb(ui.picture, &buf) };
+                    ui.preview_active = true;
+                    return;
+                }
+            }
+            if ui.preview_active {
+                ui.preview_active = false;
+                let ph = make_placeholder_rgb();
+                unsafe { set_picture_rgb(ui.picture, &ph) };
+            }
+        });
+        1 // G_SOURCE_CONTINUE
+    }
+
     fn post_event(tx: &Sender<UiEvent>, ev: UiEvent) {
         let _ = tx.send(ev);
         unsafe {
             g_idle_add(drain_events_cb, std::ptr::null_mut());
+        }
+    }
+
+    unsafe fn rebuild_faces_list(list: *mut GtkWidget, meta: Option<&FaceMeta>) {
+        let s = tr();
+        unsafe {
+            gtk_list_box_remove_all(list);
+            let Some(m) = meta else {
+                let (row, _) = make_action_row(s.empty_faces_title, s.empty_faces_sub, None, None);
+                gtk_list_box_append(list, row);
+                return;
+            };
+            let anchor_count = m.ir_anchors.len().max(m.rgb_anchors.len());
+            let adapt_count = m.ir_adaptive.len().max(m.rgb_adaptive.len());
+            if anchor_count == 0 && adapt_count == 0 {
+                let (row, _) = make_action_row(s.empty_faces_title, s.empty_faces_sub, None, None);
+                gtk_list_box_append(list, row);
+                return;
+            }
+
+            for i in 0..anchor_count {
+                let has_ir = i < m.ir_anchors.len();
+                let has_rgb = i < m.rgb_anchors.len();
+                let ts = m
+                    .ir_anchors
+                    .get(i)
+                    .or_else(|| m.rgb_anchors.get(i))
+                    .copied()
+                    .unwrap_or(0);
+                let title = format!("{} {}", s.face_item_prefix, i + 1);
+                let tag = if has_ir && has_rgb {
+                    s.dual_sensor_tag
+                } else {
+                    s.single_sensor_tag
+                };
+                let sub = format!("{tag}  ·  {}: {}", s.enrolled_at_prefix, format_unix_ts(ts));
+                let (row, btn) =
+                    make_action_row(&title, &sub, Some(s.btn_delete), Some("flat"));
+                if let Some(b) = btn {
+                    connect_clicked_with_data(b, on_delete_anchor, i as *mut c_void);
+                }
+                gtk_list_box_append(list, row);
+            }
+
+            for i in 0..adapt_count {
+                let ts = m
+                    .ir_adaptive
+                    .get(i)
+                    .or_else(|| m.rgb_adaptive.get(i))
+                    .copied()
+                    .unwrap_or(0);
+                let title = format!("{} {}", s.adaptive_item_prefix, i + 1);
+                let sub = format!("{}: {}", s.enrolled_at_prefix, format_unix_ts(ts));
+                let (row, btn) =
+                    make_action_row(&title, &sub, Some(s.btn_delete), Some("flat"));
+                if let Some(b) = btn {
+                    connect_clicked_with_data(b, on_delete_adaptive, i as *mut c_void);
+                }
+                gtk_list_box_append(list, row);
+            }
+        }
+    }
+
+    fn friendly_mode(mode: &str) -> &'static str {
+        let s = tr();
+        if mode.contains("ir_rgb") {
+            s.mode_5layer
+        } else if mode.contains("dark") {
+            s.mode_dark_ir
+        } else if mode.contains("ir_only") {
+            s.mode_ir_only
+        } else if mode.contains("rgb_only") {
+            s.mode_rgb_only
+        } else {
+            s.mode_nomatch
+        }
+    }
+
+    unsafe fn rebuild_history_list(list: *mut GtkWidget, history: &[HistoryEntry]) {
+        let s = tr();
+        unsafe {
+            gtk_list_box_remove_all(list);
+            if history.is_empty() {
+                let (row, _) = make_action_row(s.empty_hist_title, s.empty_hist_sub, None, None);
+                gtk_list_box_append(list, row);
+                return;
+            }
+            for h in history {
+                let icon = if h.ok { "✅" } else { "❌" };
+                let verdict = if h.ok { s.hist_ok } else { s.hist_fail };
+                let mode_str = friendly_mode(&h.mode);
+                let title = format!("{icon} {verdict}  ·  {mode_str}  ·  {}", format_unix_ts(h.ts));
+                let mut parts: Vec<String> = Vec::new();
+                if h.ir >= 0.0 {
+                    parts.push(format!("IR {:.3}", h.ir));
+                }
+                if h.rgb >= 0.0 {
+                    parts.push(format!("RGB {:.3}", h.rgb));
+                }
+                if h.ear >= 0.0 {
+                    parts.push(format!("EAR {:.2}", h.ear));
+                }
+                if h.live >= 0.0 {
+                    parts.push(format!("Live {:.2}", h.live));
+                }
+                if h.skew > 0 {
+                    parts.push(format!("{}ms", h.skew));
+                }
+                if h.learned {
+                    parts.push(s.hist_learned.to_string());
+                }
+                let sub = if parts.is_empty() {
+                    "-".to_string()
+                } else {
+                    parts.join("  ·  ")
+                };
+                let (row, _) = make_action_row(&title, &sub, None, None);
+                gtk_list_box_append(list, row);
+            }
         }
     }
 
@@ -165,6 +504,11 @@ mod app {
                         gtk_text_buffer_insert(ui.text_buf, &mut iter, c.as_ptr(), -1);
                         gtk_text_view_scroll_to_iter(ui.text_view, &mut iter, 0.0, 0, 0.0, 1.0);
                     },
+                    UiEvent::Progress(frac, text) => unsafe {
+                        gtk_progress_bar_set_fraction(ui.progress_bar, frac.clamp(0.0, 1.0));
+                        let ct = cstr(&text);
+                        gtk_progress_bar_set_text(ui.progress_bar, ct.as_ptr());
+                    },
                     UiEvent::Busy(busy) => unsafe {
                         if busy {
                             gtk_spinner_start(ui.spinner);
@@ -181,20 +525,27 @@ mod app {
                         let toast = adw_toast_new(c.as_ptr());
                         adw_toast_overlay_add_toast(ui.toast_overlay, toast);
                     },
-                    UiEvent::StatusUpdated {
+                    UiEvent::DataRefreshed {
                         daemon,
                         npu,
                         vault,
                         models_status,
+                        thresholds,
+                        meta,
+                        history,
                     } => unsafe {
                         let cd = cstr(&daemon);
                         let cn = cstr(&npu);
                         let cv = cstr(&vault);
                         let cm = cstr(&models_status);
+                        let ct = cstr(&thresholds);
                         adw_action_row_set_subtitle(ui.row_daemon, cd.as_ptr());
                         adw_action_row_set_subtitle(ui.row_npu, cn.as_ptr());
                         adw_action_row_set_subtitle(ui.row_vault, cv.as_ptr());
                         adw_action_row_set_subtitle(ui.row_models_status, cm.as_ptr());
+                        adw_action_row_set_subtitle(ui.row_thresholds, ct.as_ptr());
+                        rebuild_faces_list(ui.faces_list, meta.as_ref());
+                        rebuild_history_list(ui.history_list, &history);
                     },
                 }
             }
@@ -202,7 +553,7 @@ mod app {
         0 // G_SOURCE_REMOVE
     }
 
-    fn probe_status_async() {
+    fn refresh_all_async() {
         let tx = UI.with(|c| c.borrow().as_ref().map(|u| u.tx.clone()));
         let Some(tx) = tx else { return };
         let s = tr();
@@ -222,7 +573,7 @@ mod app {
                 s.daemon_fmt_service, svc_active, s.daemon_fmt_socket, sock_active
             );
 
-            let (det, rec, att, liv) = read_configured_models();
+            let ((det, rec, att, liv), thresholds) = read_configured_models_and_thresholds();
             let dir = "/usr/local/share/faceid-models";
             let mut missing: Vec<String> = Vec::new();
             for m in [&det, &rec, &att, &liv] {
@@ -256,25 +607,57 @@ mod app {
             let cred_path = format!("/var/lib/faceid-rs/{user}.cred");
             let enrolled = Path::new(&cred_path).exists();
             let vault = format!(
-                "TPM 2.0: {}  |  {} '{user}': {}",
+                "{}  |  {} '{user}': {}",
                 if has_tpm { s.vault_tpm_sealed } else { s.vault_host_key },
                 s.vault_user,
                 if enrolled { s.vault_enrolled } else { s.vault_not_enrolled }
             );
 
+            let meta = read_face_meta(&user);
+            let history = read_history(&user);
+
             post_event(
                 &tx,
-                UiEvent::StatusUpdated {
+                UiEvent::DataRefreshed {
                     daemon,
                     npu,
                     vault,
                     models_status,
+                    thresholds,
+                    meta,
+                    history,
                 },
             );
         });
     }
 
-    fn run_command_async(label: &'static str, prog: String, args: Vec<String>) {
+    fn parse_enroll_progress(line: &str) -> Option<(f64, String)> {
+        if !line.starts_with("PROGRESS ") {
+            return None;
+        }
+        // e.g. "PROGRESS ir+rgb IR=2/4(0.91) RGB=2/4(0.88) engine=npu_r50"
+        for tok in line.split_whitespace() {
+            if let Some(frac) = tok.strip_prefix("IR=").or_else(|| {
+                if tok.contains('/') && tok.chars().next()?.is_ascii_digit() {
+                    Some(tok)
+                } else {
+                    None
+                }
+            }) {
+                let clean = frac.split('(').next().unwrap_or(frac);
+                if let Some((a, b)) = clean.split_once('/') {
+                    if let (Ok(cur), Ok(tot)) = (a.parse::<f64>(), b.parse::<f64>()) {
+                        if tot > 0.0 {
+                            return Some((cur / tot, format!("{cur:.0} / {tot:.0}")));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn run_command_async(label: &'static str, prog: String, args: Vec<String>, is_enroll: bool) {
         let tx = UI.with(|c| {
             let borrow = c.borrow();
             let ui = borrow.as_ref()?;
@@ -288,6 +671,9 @@ mod app {
         let s = tr();
 
         post_event(&tx, UiEvent::Busy(true));
+        if is_enroll {
+            post_event(&tx, UiEvent::Progress(0.05, s.preview_enrolling_hint.to_string()));
+        }
         post_event(&tx, UiEvent::LogLine(format!(">>> {label}")));
 
         thread::spawn(move || {
@@ -309,6 +695,11 @@ mod app {
                     });
                     if let Some(stdout) = child.stdout.take() {
                         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                            if is_enroll {
+                                if let Some((f, txt)) = parse_enroll_progress(&line) {
+                                    post_event(&tx, UiEvent::Progress(f, txt));
+                                }
+                            }
                             post_event(&tx, UiEvent::LogLine(line));
                         }
                     }
@@ -316,6 +707,19 @@ mod app {
                         let _ = h.join();
                     }
                     let ok = child.wait().map(|st| st.success()).unwrap_or(false);
+                    if is_enroll {
+                        post_event(
+                            &tx,
+                            UiEvent::Progress(
+                                if ok { 1.0 } else { 0.0 },
+                                if ok {
+                                    format!("{label}: {}", s.toast_ok_suffix)
+                                } else {
+                                    s.preview_idle_hint.to_string()
+                                },
+                            ),
+                        );
+                    }
                     post_event(
                         &tx,
                         UiEvent::Toast(format!(
@@ -330,12 +734,12 @@ mod app {
                 }
             }
             post_event(&tx, UiEvent::Busy(false));
-            probe_status_async();
+            refresh_all_async();
         });
     }
 
     extern "C" fn on_refresh(_btn: *mut GtkWidget, _data: *mut c_void) {
-        probe_status_async();
+        refresh_all_async();
     }
 
     extern "C" fn on_enroll_both(_btn: *mut GtkWidget, _data: *mut c_void) {
@@ -344,6 +748,7 @@ mod app {
             tr().act_enroll,
             "pkexec".to_string(),
             vec![authd_bin().to_string(), "enroll".to_string(), user, "both".to_string(), "4".to_string()],
+            true,
         );
     }
 
@@ -353,6 +758,7 @@ mod app {
             tr().act_test,
             "pkexec".to_string(),
             vec![authd_bin().to_string(), "test".to_string(), user],
+            false,
         );
     }
 
@@ -361,6 +767,7 @@ mod app {
             tr().act_probe,
             authd_bin().to_string(),
             vec!["probe".to_string()],
+            false,
         );
     }
 
@@ -369,6 +776,7 @@ mod app {
             tr().act_detect,
             authd_bin().to_string(),
             vec!["detect".to_string()],
+            false,
         );
     }
 
@@ -377,7 +785,72 @@ mod app {
             tr().act_list_models,
             authd_bin().to_string(),
             vec!["models".to_string(), "list".to_string()],
+            false,
         );
+    }
+
+    extern "C" fn on_delete_anchor(_btn: *mut GtkWidget, data: *mut c_void) {
+        let idx = data as usize;
+        let user = current_user();
+        run_command_async(
+            tr().act_delete_face,
+            "pkexec".to_string(),
+            vec![
+                authd_bin().to_string(),
+                "templates".to_string(),
+                "delete".to_string(),
+                user,
+                "anchor".to_string(),
+                idx.to_string(),
+            ],
+            false,
+        );
+    }
+
+    extern "C" fn on_delete_adaptive(_btn: *mut GtkWidget, data: *mut c_void) {
+        let idx = data as usize;
+        let user = current_user();
+        run_command_async(
+            tr().act_delete_face,
+            "pkexec".to_string(),
+            vec![
+                authd_bin().to_string(),
+                "templates".to_string(),
+                "delete".to_string(),
+                user,
+                "adaptive".to_string(),
+                idx.to_string(),
+            ],
+            false,
+        );
+    }
+
+    extern "C" fn on_clear_history(_btn: *mut GtkWidget, _data: *mut c_void) {
+        run_command_async(
+            tr().act_clear_hist,
+            "pkexec".to_string(),
+            vec![authd_bin().to_string(), "history".to_string(), "clear".to_string()],
+            false,
+        );
+    }
+
+    extern "C" fn on_save_lang(_btn: *mut GtkWidget, _data: *mut c_void) {
+        let s = tr();
+        UI.with(|c| {
+            let borrow = c.borrow();
+            let Some(ui) = borrow.as_ref() else { return };
+            let idx = unsafe { adw_combo_row_get_selected(ui.combo_lang) as usize };
+            let code = LANG_IDS.get(idx).copied().unwrap_or("auto");
+            let msg = match save_lang_pref(code) {
+                Ok(()) => s.toast_lang_saved.to_string(),
+                Err(e) => e,
+            };
+            unsafe {
+                let cm = cstr(&msg);
+                let toast = adw_toast_new(cm.as_ptr());
+                adw_toast_overlay_add_toast(ui.toast_overlay, toast);
+            }
+        });
     }
 
     extern "C" fn on_apply_models(_btn: *mut GtkWidget, _data: *mut c_void) {
@@ -410,6 +883,7 @@ mod app {
                 att,
                 liv,
             ],
+            false,
         );
     }
 
@@ -418,6 +892,7 @@ mod app {
             tr().act_restart,
             "pkexec".to_string(),
             vec!["systemctl".to_string(), "restart".to_string(), "faceid-auth.service".to_string()],
+            false,
         );
     }
 
@@ -427,17 +902,26 @@ mod app {
             tr().act_revoke,
             "pkexec".to_string(),
             vec![authd_bin().to_string(), "revoke".to_string(), user],
+            false,
         );
     }
 
     unsafe fn connect_clicked(btn: *mut GtkWidget, cb: extern "C" fn(*mut GtkWidget, *mut c_void)) {
+        unsafe { connect_clicked_with_data(btn, cb, std::ptr::null_mut()) };
+    }
+
+    unsafe fn connect_clicked_with_data(
+        btn: *mut GtkWidget,
+        cb: extern "C" fn(*mut GtkWidget, *mut c_void),
+        data: *mut c_void,
+    ) {
         let sig = cstr("clicked");
         unsafe {
             g_signal_connect_data(
                 btn,
                 sig.as_ptr(),
                 cb as *const c_void,
-                std::ptr::null_mut(),
+                data,
                 std::ptr::null(),
                 0,
             );
@@ -492,13 +976,14 @@ mod app {
 
     extern "C" fn on_activate(app: *mut AdwApplication, _data: *mut c_void) {
         let s = tr();
-        let (cfg_det, cfg_rec, cfg_att, cfg_liv) = read_configured_models();
+        let ((cfg_det, cfg_rec, cfg_att, cfg_liv), _) = read_configured_models_and_thresholds();
+        let saved_lang = read_saved_lang_pref();
 
         unsafe {
             let win = adw_application_window_new(app);
             let wt = cstr(s.app_title);
             gtk_window_set_title(win, wt.as_ptr());
-            gtk_window_set_default_size(win, 740, 820);
+            gtk_window_set_default_size(win, 780, 860);
 
             let toolbar_view = adw_toolbar_view_new();
             let header = adw_header_bar_new();
@@ -525,59 +1010,183 @@ mod app {
 
             let mut action_buttons: Vec<*mut GtkWidget> = Vec::new();
 
-            // ==================== TAB 1: OVERVIEW ====================
-            let page_overview = adw_preferences_page_new();
+            // ==================== TAB 1: FACES & LIVE PREVIEW ====================
+            let page_faces = adw_preferences_page_new();
 
             let grp_status = adw_preferences_group_new();
             let g1_t = cstr(s.grp_status_title);
-            let g1_d = cstr(s.grp_status_desc);
             adw_preferences_group_set_title(grp_status, g1_t.as_ptr());
-            adw_preferences_group_set_description(grp_status, g1_d.as_ptr());
-
             let (row_daemon, _) = make_action_row(s.row_daemon_title, s.checking, None, None);
             let (row_npu, _) = make_action_row(s.row_npu_title, s.checking, None, None);
             let (row_vault, _) = make_action_row(s.row_vault_title, s.checking, None, None);
             adw_preferences_group_add(grp_status, row_daemon);
             adw_preferences_group_add(grp_status, row_npu);
             adw_preferences_group_add(grp_status, row_vault);
-            adw_preferences_page_add(page_overview, grp_status);
+            adw_preferences_page_add(page_faces, grp_status);
 
-            let grp_bio = adw_preferences_group_new();
-            let g2_t = cstr(s.grp_bio_title);
-            adw_preferences_group_set_title(grp_bio, g2_t.as_ptr());
+            // Live Dual-Camera Preview & Enrollment Card
+            let grp_preview = adw_preferences_group_new();
+            let gp_t = cstr(s.grp_preview_title);
+            let gp_d = cstr(s.grp_preview_desc);
+            adw_preferences_group_set_title(grp_preview, gp_t.as_ptr());
+            adw_preferences_group_set_description(grp_preview, gp_d.as_ptr());
 
-            let (r_enroll, b_enroll) = make_action_row(
-                s.row_enroll_title,
-                s.row_enroll_sub,
-                Some(s.btn_enroll),
-                Some("suggested-action"),
+            let preview_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+            let card_cls = cstr("card");
+            gtk_widget_add_css_class(preview_card, card_cls.as_ptr());
+            gtk_widget_set_margin_top(preview_card, 4);
+            gtk_widget_set_margin_bottom(preview_card, 4);
+
+            let picture = gtk_picture_new();
+            gtk_picture_set_can_shrink(picture, 1);
+            gtk_widget_set_size_request(picture, 600, 225);
+            gtk_widget_set_margin_top(picture, 12);
+            gtk_widget_set_margin_start(picture, 12);
+            gtk_widget_set_margin_end(picture, 12);
+            let ph = make_placeholder_rgb();
+            set_picture_rgb(picture, &ph);
+            gtk_box_append(preview_card, picture);
+
+            let progress_bar = gtk_progress_bar_new();
+            gtk_progress_bar_set_show_text(progress_bar, 1);
+            gtk_progress_bar_set_fraction(progress_bar, 0.0);
+            let idle_txt = cstr(s.preview_idle_hint);
+            gtk_progress_bar_set_text(progress_bar, idle_txt.as_ptr());
+            gtk_widget_set_margin_start(progress_bar, 14);
+            gtk_widget_set_margin_end(progress_bar, 14);
+            gtk_box_append(preview_card, progress_bar);
+
+            let btn_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+            gtk_widget_set_margin_top(btn_bar, 2);
+            gtk_widget_set_margin_bottom(btn_bar, 12);
+            gtk_widget_set_margin_start(btn_bar, 14);
+            gtk_widget_set_margin_end(btn_bar, 14);
+
+            let c_enr = cstr(s.btn_enroll);
+            let b_enroll = gtk_button_new_with_label(c_enr.as_ptr());
+            let c_sug = cstr("suggested-action");
+            gtk_widget_add_css_class(b_enroll, c_sug.as_ptr());
+            gtk_widget_set_hexpand(b_enroll, 1);
+            connect_clicked(b_enroll, on_enroll_both);
+            action_buttons.push(b_enroll);
+            gtk_box_append(btn_bar, b_enroll);
+
+            let c_tst = cstr(s.btn_test);
+            let b_test = gtk_button_new_with_label(c_tst.as_ptr());
+            gtk_widget_set_hexpand(b_test, 1);
+            connect_clicked(b_test, on_test_unlock);
+            action_buttons.push(b_test);
+            gtk_box_append(btn_bar, b_test);
+
+            let c_prb = cstr(s.btn_probe);
+            let b_probe = gtk_button_new_with_label(c_prb.as_ptr());
+            connect_clicked(b_probe, on_probe);
+            action_buttons.push(b_probe);
+            gtk_box_append(btn_bar, b_probe);
+
+            gtk_box_append(preview_card, btn_bar);
+            adw_preferences_group_add(grp_preview, preview_card);
+            adw_preferences_page_add(page_faces, grp_preview);
+
+            // Enrolled Faces List (Face 1, Face 2, ...)
+            let grp_faces = adw_preferences_group_new();
+            let gf_t = cstr(s.grp_enrolled_title);
+            let gf_d = cstr(s.grp_enrolled_desc);
+            adw_preferences_group_set_title(grp_faces, gf_t.as_ptr());
+            adw_preferences_group_set_description(grp_faces, gf_d.as_ptr());
+
+            let faces_list = gtk_list_box_new();
+            gtk_list_box_set_selection_mode(faces_list, GTK_SELECTION_NONE);
+            let boxed_cls = cstr("boxed-list");
+            gtk_widget_add_css_class(faces_list, boxed_cls.as_ptr());
+            adw_preferences_group_add(grp_faces, faces_list);
+
+            let (r_revoke, b_revoke) = make_action_row(
+                s.row_revoke_title,
+                s.row_revoke_sub,
+                Some(s.btn_revoke),
+                Some("destructive-action"),
             );
-            if let Some(b) = b_enroll {
-                connect_clicked(b, on_enroll_both);
+            gtk_widget_set_margin_top(r_revoke, 8);
+            if let Some(b) = b_revoke {
+                connect_clicked(b, on_revoke);
                 action_buttons.push(b);
             }
-            adw_preferences_group_add(grp_bio, r_enroll);
+            adw_preferences_group_add(grp_faces, r_revoke);
+            adw_preferences_page_add(page_faces, grp_faces);
 
-            let (r_test, b_test) =
-                make_action_row(s.row_test_title, s.row_test_sub, Some(s.btn_test), None);
-            if let Some(b) = b_test {
-                connect_clicked(b, on_test_unlock);
+            let n_fc = cstr("faces");
+            let t_fc = cstr(s.tab_faces);
+            let i_fc = cstr("avatar-default-symbolic");
+            adw_view_stack_add_titled_with_icon(
+                stack,
+                page_faces,
+                n_fc.as_ptr(),
+                t_fc.as_ptr(),
+                i_fc.as_ptr(),
+            );
+
+            // ==================== TAB 2: UNLOCK HISTORY & SCORES ====================
+            let page_history = adw_preferences_page_new();
+
+            let grp_hist = adw_preferences_group_new();
+            let gh_t = cstr(s.grp_history_title);
+            let gh_d = cstr(s.grp_history_desc);
+            adw_preferences_group_set_title(grp_hist, gh_t.as_ptr());
+            adw_preferences_group_set_description(grp_hist, gh_d.as_ptr());
+
+            let (r_clr, b_clr) = make_action_row(
+                s.row_clear_hist_title,
+                s.row_clear_hist_sub,
+                Some(s.btn_clear_hist),
+                Some("destructive-action"),
+            );
+            if let Some(b) = b_clr {
+                connect_clicked(b, on_clear_history);
                 action_buttons.push(b);
             }
-            adw_preferences_group_add(grp_bio, r_test);
+            adw_preferences_group_add(grp_hist, r_clr);
 
-            let (r_probe, b_probe) =
-                make_action_row(s.row_probe_title, s.row_probe_sub, Some(s.btn_probe), None);
-            if let Some(b) = b_probe {
-                connect_clicked(b, on_probe);
-                action_buttons.push(b);
-            }
-            adw_preferences_group_add(grp_bio, r_probe);
-            adw_preferences_page_add(page_overview, grp_bio);
+            let history_list = gtk_list_box_new();
+            gtk_list_box_set_selection_mode(history_list, GTK_SELECTION_NONE);
+            gtk_widget_add_css_class(history_list, boxed_cls.as_ptr());
+            gtk_widget_set_margin_top(history_list, 10);
+            adw_preferences_group_add(grp_hist, history_list);
+            adw_preferences_page_add(page_history, grp_hist);
 
-            let grp_maint = adw_preferences_group_new();
-            let g3_t = cstr(s.grp_maint_title);
-            adw_preferences_group_set_title(grp_maint, g3_t.as_ptr());
+            let n_hs = cstr("history");
+            let t_hs = cstr(s.tab_history);
+            let i_hs = cstr("document-open-recent-symbolic");
+            adw_view_stack_add_titled_with_icon(
+                stack,
+                page_history,
+                n_hs.as_ptr(),
+                t_hs.as_ptr(),
+                i_hs.as_ptr(),
+            );
+
+            // ==================== TAB 3: MODELS & SETTINGS ====================
+            let page_settings = adw_preferences_page_new();
+
+            let grp_pref = adw_preferences_group_new();
+            let gpr_t = cstr(s.grp_pref_title);
+            adw_preferences_group_set_title(grp_pref, gpr_t.as_ptr());
+
+            let combo_lang = make_combo_row(
+                s.row_lang_title,
+                s.row_lang_sub,
+                LANG_LABELS,
+                index_of(LANG_IDS, &saved_lang),
+            );
+            let c_sl = cstr(s.btn_save_lang);
+            let b_save_lang = gtk_button_new_with_label(c_sl.as_ptr());
+            gtk_widget_set_valign(b_save_lang, GTK_ALIGN_CENTER);
+            connect_clicked(b_save_lang, on_save_lang);
+            adw_action_row_add_suffix(combo_lang, b_save_lang);
+            adw_preferences_group_add(grp_pref, combo_lang);
+
+            let (row_thresholds, _) = make_action_row(s.row_thresh_title, s.checking, None, None);
+            adw_preferences_group_add(grp_pref, row_thresholds);
 
             let (r_restart, b_restart) = make_action_row(
                 s.row_restart_title,
@@ -589,34 +1198,20 @@ mod app {
                 connect_clicked(b, on_restart_daemon);
                 action_buttons.push(b);
             }
-            adw_preferences_group_add(grp_maint, r_restart);
+            adw_preferences_group_add(grp_pref, r_restart);
 
-            let (r_revoke, b_revoke) = make_action_row(
-                s.row_revoke_title,
-                s.row_revoke_sub,
-                Some(s.btn_revoke),
-                Some("destructive-action"),
+            let (r_det, b_det) = make_action_row(
+                s.row_detect_title,
+                s.row_detect_sub,
+                Some(s.btn_detect),
+                None,
             );
-            if let Some(b) = b_revoke {
-                connect_clicked(b, on_revoke);
+            if let Some(b) = b_det {
+                connect_clicked(b, on_detect);
                 action_buttons.push(b);
             }
-            adw_preferences_group_add(grp_maint, r_revoke);
-            adw_preferences_page_add(page_overview, grp_maint);
-
-            let n_ov = cstr("overview");
-            let t_ov = cstr(s.tab_overview);
-            let i_ov = cstr("security-high-symbolic");
-            adw_view_stack_add_titled_with_icon(
-                stack,
-                page_overview,
-                n_ov.as_ptr(),
-                t_ov.as_ptr(),
-                i_ov.as_ptr(),
-            );
-
-            // ==================== TAB 2: SETUP & MODEL WIZARD ====================
-            let page_wizard = adw_preferences_page_new();
+            adw_preferences_group_add(grp_pref, r_det);
+            adw_preferences_page_add(page_settings, grp_pref);
 
             let grp_models = adw_preferences_group_new();
             let gm_t = cstr(s.grp_models_title);
@@ -680,52 +1275,17 @@ mod app {
                 action_buttons.push(b);
             }
             adw_preferences_group_add(grp_models, r_list);
-            adw_preferences_page_add(page_wizard, grp_models);
+            adw_preferences_page_add(page_settings, grp_models);
 
-            let grp_steps = adw_preferences_group_new();
-            let gs_t = cstr(s.grp_steps_title);
-            let gs_d = cstr(s.grp_steps_desc);
-            adw_preferences_group_set_title(grp_steps, gs_t.as_ptr());
-            adw_preferences_group_set_description(grp_steps, gs_d.as_ptr());
-
-            let (r_s1, b_s1) =
-                make_action_row(s.row_step1_title, s.row_step1_sub, Some(s.btn_step1), None);
-            if let Some(b) = b_s1 {
-                connect_clicked(b, on_detect);
-                action_buttons.push(b);
-            }
-            adw_preferences_group_add(grp_steps, r_s1);
-
-            let (r_s2, b_s2) = make_action_row(
-                s.row_step2_title,
-                s.row_step2_sub,
-                Some(s.btn_step2),
-                Some("suggested-action"),
-            );
-            if let Some(b) = b_s2 {
-                connect_clicked(b, on_enroll_both);
-                action_buttons.push(b);
-            }
-            adw_preferences_group_add(grp_steps, r_s2);
-
-            let (r_s3, b_s3) =
-                make_action_row(s.row_step3_title, s.row_step3_sub, Some(s.btn_step3), None);
-            if let Some(b) = b_s3 {
-                connect_clicked(b, on_test_unlock);
-                action_buttons.push(b);
-            }
-            adw_preferences_group_add(grp_steps, r_s3);
-            adw_preferences_page_add(page_wizard, grp_steps);
-
-            let n_wz = cstr("wizard");
-            let t_wz = cstr(s.tab_wizard);
-            let i_wz = cstr("system-software-install-symbolic");
+            let n_st = cstr("settings");
+            let t_st = cstr(s.tab_settings);
+            let i_st = cstr("emblem-system-symbolic");
             adw_view_stack_add_titled_with_icon(
                 stack,
-                page_wizard,
-                n_wz.as_ptr(),
-                t_wz.as_ptr(),
-                i_wz.as_ptr(),
+                page_settings,
+                n_st.as_ptr(),
+                t_st.as_ptr(),
+                i_st.as_ptr(),
             );
 
             // ==================== SHARED BOTTOM DIAGNOSTIC CONSOLE ====================
@@ -733,8 +1293,8 @@ mod app {
             gtk_text_view_set_editable(text_view, 0);
             gtk_text_view_set_monospace(text_view, 1);
             gtk_text_view_set_wrap_mode(text_view, GTK_WRAP_WORD_CHAR);
-            gtk_widget_set_margin_top(text_view, 8);
-            gtk_widget_set_margin_bottom(text_view, 8);
+            gtk_widget_set_margin_top(text_view, 6);
+            gtk_widget_set_margin_bottom(text_view, 6);
             gtk_widget_set_margin_start(text_view, 10);
             gtk_widget_set_margin_end(text_view, 10);
 
@@ -743,13 +1303,12 @@ mod app {
             gtk_text_buffer_set_text(text_buf, init_msg.as_ptr(), -1);
 
             let sw = gtk_scrolled_window_new();
-            gtk_scrolled_window_set_min_content_height(sw, 130);
+            gtk_scrolled_window_set_min_content_height(sw, 105);
             gtk_scrolled_window_set_child(sw, text_view);
             gtk_widget_set_margin_top(sw, 4);
-            gtk_widget_set_margin_bottom(sw, 12);
+            gtk_widget_set_margin_bottom(sw, 10);
             gtk_widget_set_margin_start(sw, 16);
             gtk_widget_set_margin_end(sw, 16);
-            let card_cls = cstr("card");
             gtk_widget_add_css_class(sw, card_cls.as_ptr());
 
             let root_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -770,6 +1329,12 @@ mod app {
                     row_npu,
                     row_vault,
                     row_models_status,
+                    row_thresholds,
+                    picture,
+                    progress_bar,
+                    faces_list,
+                    history_list,
+                    combo_lang,
                     combo_det,
                     combo_rec,
                     combo_att,
@@ -777,13 +1342,15 @@ mod app {
                     text_view,
                     text_buf,
                     action_buttons,
+                    preview_active: false,
                     tx,
                     rx,
                 });
             });
 
+            g_timeout_add(66, preview_tick_cb, std::ptr::null_mut());
             gtk_window_present(win);
-            probe_status_async();
+            refresh_all_async();
         }
     }
 

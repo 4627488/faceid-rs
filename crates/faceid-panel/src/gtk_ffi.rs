@@ -1,10 +1,12 @@
-//! Minimal zero-dependency C FFI bindings to GTK 4 and Libadwaita 1.
+//! Minimal zero-dependency C FFI bindings to GTK 4, GDK 4, and Libadwaita 1.
 
 #![allow(non_camel_case_types, dead_code)]
 
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 
 pub type GObject = c_void;
+pub type GBytes = c_void;
+pub type GdkTexture = c_void;
 pub type GtkWidget = c_void;
 pub type GtkWindow = c_void;
 pub type GtkTextBuffer = c_void;
@@ -19,8 +21,11 @@ pub type GApplication = c_void;
 pub const G_APPLICATION_DEFAULT_FLAGS: c_int = 0;
 pub const GTK_ALIGN_CENTER: c_int = 3;
 pub const GTK_WRAP_WORD_CHAR: c_int = 3;
+pub const GTK_ORIENTATION_HORIZONTAL: c_int = 0;
 pub const GTK_ORIENTATION_VERTICAL: c_int = 1;
+pub const GTK_SELECTION_NONE: c_int = 0;
 pub const ADW_VIEW_SWITCHER_POLICY_WIDE: c_int = 1;
+pub const GDK_MEMORY_R8G8B8: c_int = 7;
 
 #[repr(C)]
 pub struct GtkTextIter {
@@ -41,6 +46,8 @@ unsafe extern "C" {
         argv: *mut *mut c_char,
     ) -> c_int;
     pub fn g_object_unref(object: *mut c_void);
+    pub fn g_bytes_new(data: *const c_void, size: usize) -> *mut GBytes;
+    pub fn g_bytes_unref(bytes: *mut GBytes);
     pub fn g_signal_connect_data(
         instance: *mut c_void,
         detailed_signal: *const c_char,
@@ -53,6 +60,20 @@ unsafe extern "C" {
         function: extern "C" fn(*mut c_void) -> c_int,
         data: *mut c_void,
     ) -> c_uint;
+    pub fn g_timeout_add(
+        interval_ms: c_uint,
+        function: extern "C" fn(*mut c_void) -> c_int,
+        data: *mut c_void,
+    ) -> c_uint;
+
+    // GDK 4
+    pub fn gdk_memory_texture_new(
+        width: c_int,
+        height: c_int,
+        format: c_int,
+        bytes: *mut GBytes,
+        stride: usize,
+    ) -> *mut GdkTexture;
 
     // Libadwaita
     pub fn adw_application_new(
@@ -67,7 +88,6 @@ unsafe extern "C" {
     pub fn adw_header_bar_new() -> *mut GtkWidget;
     pub fn adw_header_bar_set_title_widget(bar: *mut GtkWidget, title: *mut GtkWidget);
     pub fn adw_header_bar_pack_end(bar: *mut GtkWidget, child: *mut GtkWidget);
-    pub fn adw_window_title_new(title: *const c_char, subtitle: *const c_char) -> *mut GtkWidget;
     pub fn adw_toast_overlay_new() -> *mut AdwToastOverlay;
     pub fn adw_toast_overlay_set_child(overlay: *mut AdwToastOverlay, child: *mut GtkWidget);
     pub fn adw_toast_overlay_add_toast(overlay: *mut AdwToastOverlay, toast: *mut AdwToast);
@@ -103,12 +123,28 @@ unsafe extern "C" {
 
     // GTK 4
     pub fn gtk_window_set_title(window: *mut GtkWindow, title: *const c_char);
+    pub fn gtk_window_set_default_size(window: *mut GtkWindow, width: c_int, height: c_int);
+    pub fn gtk_window_present(window: *mut GtkWindow);
     pub fn gtk_box_new(orientation: c_int, spacing: c_int) -> *mut GtkWidget;
     pub fn gtk_box_append(box_: *mut GtkWidget, child: *mut GtkWidget);
     pub fn gtk_widget_set_vexpand(widget: *mut GtkWidget, expand: c_int);
+    pub fn gtk_widget_set_hexpand(widget: *mut GtkWidget, expand: c_int);
+    pub fn gtk_widget_set_size_request(widget: *mut GtkWidget, width: c_int, height: c_int);
     pub fn gtk_string_list_new(strings: *const *const c_char) -> *mut c_void;
-    pub fn gtk_window_set_default_size(window: *mut GtkWindow, width: c_int, height: c_int);
-    pub fn gtk_window_present(window: *mut GtkWindow);
+    pub fn gtk_picture_new() -> *mut GtkWidget;
+    pub fn gtk_picture_set_paintable(picture: *mut GtkWidget, paintable: *mut c_void);
+    pub fn gtk_picture_set_can_shrink(picture: *mut GtkWidget, can_shrink: c_int);
+    pub fn gtk_progress_bar_new() -> *mut GtkWidget;
+    pub fn gtk_progress_bar_set_fraction(pbar: *mut GtkWidget, fraction: f64);
+    pub fn gtk_progress_bar_set_text(pbar: *mut GtkWidget, text: *const c_char);
+    pub fn gtk_progress_bar_set_show_text(pbar: *mut GtkWidget, show_text: c_int);
+    pub fn gtk_list_box_new() -> *mut GtkWidget;
+    pub fn gtk_list_box_append(box_: *mut GtkWidget, child: *mut GtkWidget);
+    pub fn gtk_list_box_remove_all(box_: *mut GtkWidget);
+    pub fn gtk_list_box_set_selection_mode(box_: *mut GtkWidget, mode: c_int);
+    pub fn gtk_label_new(str_: *const c_char) -> *mut GtkWidget;
+    pub fn gtk_label_set_text(label: *mut GtkWidget, str_: *const c_char);
+    pub fn gtk_label_set_xalign(label: *mut GtkWidget, xalign: f32);
     pub fn gtk_button_new_with_label(label: *const c_char) -> *mut GtkWidget;
     pub fn gtk_button_new_from_icon_name(icon_name: *const c_char) -> *mut GtkWidget;
     pub fn gtk_widget_add_css_class(widget: *mut GtkWidget, css_class: *const c_char);
