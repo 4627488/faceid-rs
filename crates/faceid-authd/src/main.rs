@@ -1,14 +1,15 @@
 //! Pure-Rust, zero-Python, multi-user Linux biometric authentication daemon & CLI (`faceid-authd`).
 //!
-//! Run without arguments under `systemd` socket activation (`faceid-auth@.service`),
-//! or invoke CLI subcommands: `detect`, `enroll`, `test`, `revoke`, `status`.
+//! Run `faceid-authd serve` under `systemd` socket activation (`Accept=no`, `faceid-auth.service`)
+//! to keep Intel NPU models warm across unlocks, or run without arguments for `Accept=yes` sockets.
+//! CLI subcommands: `detect`, `enroll`, `test`, `probe`, `revoke`, `status`.
 
 use std::ffi::{c_int, c_uint, c_void};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +22,7 @@ use faceid_core::biohash::{
 };
 use faceid_core::config::{Config, DEFAULT_CONFIG_PATH};
 use faceid_core::profile::ProfileBank;
-use faceid_onnx::FacePipeline;
+use faceid_onnx::{EMBEDDING_DIM, FaceDetection, FacePipeline, NpuAuthEngine, has_compiled_npu_support};
 use faceid_sensors::{detect::detect_hardware, open_ir_source, open_rgb_source};
 use faceid_vault::{TemplateVault, has_tpm2, open_vault, validate_username};
 
@@ -115,16 +116,94 @@ fn acquire_camera_lock(lock_path: &str) -> Result<File, String> {
     Ok(file)
 }
 
-fn load_pipeline(cfg: &Config) -> Result<FacePipeline, String> {
-    let det = format!("{}/det_500m.onnx", cfg.models_dir.trim_end_matches('/'));
-    let rec = format!("{}/w600k_mbf.onnx", cfg.models_dir.trim_end_matches('/'));
-    FacePipeline::load(&det, &rec)
+fn writable_npu_cache_dir(preferred: &str) -> Option<String> {
+    let mut candidates = vec![preferred.to_string()];
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            candidates.push(format!("{home}/.cache/faceid-npu"));
+        }
+    }
+    candidates.push("/tmp/faceid-npu-cache".to_string());
+    for dir in candidates {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let probe = Path::new(&dir).join(".write_probe");
+            if OpenOptions::new().write(true).create(true).truncate(true).open(&probe).is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
+struct WarmEngines {
+    pipe: FacePipeline,
+    npu: Option<NpuAuthEngine>,
+}
+
+impl WarmEngines {
+    fn load(cfg: &Config) -> Result<Self, String> {
+        let dir = cfg.models_dir.trim_end_matches('/');
+        let det = format!("{dir}/det_500m.onnx");
+        let rec = format!("{dir}/w600k_mbf.onnx");
+        let pipe = FacePipeline::load(&det, &rec)?;
+
+        let r50 = format!("{dir}/w600k_r50.onnx");
+        let lmk = format!("{dir}/2d106det.onnx");
+        let liv = format!("{dir}/minifasnet_v2.onnx");
+
+        let npu = if cfg.npu_enabled
+            && has_compiled_npu_support()
+            && Path::new(&r50).exists()
+            && Path::new(&lmk).exists()
+            && Path::new(&liv).exists()
+        {
+            let cache_dir = writable_npu_cache_dir(&cfg.npu_cache_dir)
+                .unwrap_or_else(|| "/tmp/faceid-npu-cache".to_string());
+            match NpuAuthEngine::load(&r50, &lmk, &liv, &cache_dir) {
+                Ok(e) => Some(e),
+                Err(err) => {
+                    eprintln!("faceid-authd: NPU engine unavailable ({err}), falling back to CPU MobileFaceNet");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        Ok(Self { pipe, npu })
+    }
+
+    fn detect_and_encode_best(
+        &mut self,
+        rgb: &[u8],
+        w: usize,
+        h: usize,
+        det_thresh: f32,
+    ) -> Result<Option<(FaceDetection, (f64, f64), [f32; EMBEDDING_DIM])>, String> {
+        if let Some(ref mut npu) = self.npu {
+            let Some((det, center, mut nchw)) =
+                self.pipe.detect_and_align_nchw(rgb, w, h, det_thresh)?
+            else {
+                return Ok(None);
+            };
+            let emb = npu.encode_r50(&mut nchw)?;
+            Ok(Some((det, center, emb)))
+        } else {
+            let Some(res) = self.pipe.detect_and_encode(rgb, w, h, det_thresh)? else {
+                return Ok(None);
+            };
+            Ok(Some((res.det, res.center_norm, res.embedding)))
+        }
+    }
 }
 
 struct VerifyOutcome {
     passed: bool,
     ir_sim: f32,
     rgb_sim: f32,
+    ear: f32,
+    liveness: f32,
     skew_ms: f64,
     mode: &'static str,
     learned: bool,
@@ -132,14 +211,13 @@ struct VerifyOutcome {
 
 fn verify_user(
     cfg: &Config,
+    engines: &mut WarmEngines,
     vault: &dyn TemplateVault,
     username: &str,
     bank: &mut ProfileBank,
     allow_adaptive_save: bool,
     stop: &AtomicBool,
 ) -> Result<VerifyOutcome, String> {
-    let mut pipe = load_pipeline(cfg)?;
-
     let ir_anchor_hashes: Vec<BioHash> = bank.ir_anchor.iter().map(|(_, h)| *h).collect();
     let rgb_anchor_hashes: Vec<BioHash> = bank.rgb_anchor.iter().map(|(_, h)| *h).collect();
     let ir_adapt_hashes: Vec<BioHash> = bank.ir_adaptive.iter().map(|(_, h)| *h).collect();
@@ -153,7 +231,14 @@ fn verify_user(
     };
     if stop.load(Ordering::Acquire) {
         return Ok(VerifyOutcome {
-            passed: false, ir_sim: -1.0, rgb_sim: -1.0, skew_ms: 0.0, mode: "cancelled", learned: false,
+            passed: false,
+            ir_sim: -1.0,
+            rgb_sim: -1.0,
+            ear: -1.0,
+            liveness: -1.0,
+            skew_ms: 0.0,
+            mode: "cancelled",
+            learned: false,
         });
     }
     let mut ir_src = if !ir_anchor_hashes.is_empty() {
@@ -169,12 +254,15 @@ fn verify_user(
         let _ = ir.read_frame(250);
     }
 
+    let use_npu = engines.npu.is_some();
     let deadline = Instant::now() + Duration::from_secs(cfg.face_timeout_secs);
     let mut paired_hits = 0u32;
     let mut dark_ir_hits = 0u32;
     let mut single_hits = 0u32;
     let mut best_ir = -1.0f32;
     let mut best_rgb = -1.0f32;
+    let mut last_ear = -1.0f32;
+    let mut last_live = -1.0f32;
     let mut last_skew = 0.0f64;
 
     while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -186,15 +274,43 @@ fn verify_user(
             if ir.has_active_emitter() && ir_frame.metric < ir.min_illuminated_span() {
                 continue;
             }
-            let Some(mut ir_res) =
-                pipe.detect_and_encode(&ir_frame.rgb, ir_frame.width, ir_frame.height, 0.55)?
+            let Some((ir_det, ir_center, mut ir_emb)) = engines.detect_and_encode_best(
+                &ir_frame.rgb,
+                ir_frame.width,
+                ir_frame.height,
+                0.55,
+            )?
             else {
                 paired_hits = 0;
                 dark_ir_hits = 0;
                 continue;
             };
-            let mut ir_hash = compute_biohash(&ir_res.embedding, &bank.salt);
-            zeroize_f32(&mut ir_res.embedding);
+
+            // Layer 4: Attention-Aware (eyes open + looking at screen) on NPU
+            if cfg.attention_enabled {
+                if let Some(ref mut npu) = engines.npu {
+                    if let Ok(att) = npu.check_attention(
+                        &ir_frame.rgb,
+                        ir_frame.width,
+                        ir_frame.height,
+                        [ir_det.x1, ir_det.y1, ir_det.x2, ir_det.y2],
+                        &ir_det.kps,
+                    ) {
+                        last_ear = att.ear;
+                        if att.ear < cfg.attention_ear_min
+                            || att.yaw > cfg.attention_yaw_max
+                        {
+                            zeroize_f32(&mut ir_emb);
+                            paired_hits = 0;
+                            dark_ir_hits = 0;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let mut ir_hash = compute_biohash(&ir_emb, &bank.salt);
+            zeroize_f32(&mut ir_emb);
 
             let ir_anchor_sim = max_biohash_similarity(&ir_anchor_hashes, &ir_hash);
             let ir_adapt_sim = if ir_adapt_hashes.is_empty() {
@@ -237,14 +353,35 @@ fn verify_user(
                 last_skew = skew_ms;
 
                 let rgb_det_thresh = if rgb_frame.metric < 30.0 { 0.45 } else { 0.55 };
-                if let Some(mut rgb_res) = pipe.detect_and_encode(
+                if let Some((rgb_det, rgb_center, mut rgb_emb)) = engines.detect_and_encode_best(
                     &rgb_frame.rgb,
                     rgb_frame.width,
                     rgb_frame.height,
                     rgb_det_thresh,
                 )? {
-                    let mut rgb_hash = compute_biohash(&rgb_res.embedding, &bank.salt);
-                    zeroize_f32(&mut rgb_res.embedding);
+                    // Layer 5: RGB Anti-Spoofing (MiniFASNetV2) on NPU
+                    if cfg.liveness_enabled {
+                        if let Some(ref mut npu) = engines.npu {
+                            if let Ok(liv) = npu.check_liveness_rgb(
+                                &rgb_frame.rgb,
+                                rgb_frame.width,
+                                rgb_frame.height,
+                                [rgb_det.x1, rgb_det.y1, rgb_det.x2, rgb_det.y2],
+                            ) {
+                                last_live = liv.prob_real;
+                                if liv.prob_real < cfg.liveness_min_prob {
+                                    zeroize_f32(&mut rgb_emb);
+                                    zeroize_u64(&mut ir_hash);
+                                    paired_hits = 0;
+                                    dark_ir_hits = 0;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    let mut rgb_hash = compute_biohash(&rgb_emb, &bank.salt);
+                    zeroize_f32(&mut rgb_emb);
 
                     let rgb_anchor_sim = max_biohash_similarity(&rgb_anchor_hashes, &rgb_hash);
                     let rgb_adapt_sim = if rgb_adapt_hashes.is_empty() {
@@ -255,8 +392,8 @@ fn verify_user(
                     let rgb_sim = rgb_anchor_sim.max(rgb_adapt_sim);
                     best_rgb = best_rgb.max(rgb_sim);
 
-                    let dx = (ir_res.center_norm.0 - rgb_res.center_norm.0).abs();
-                    let dy = (ir_res.center_norm.1 - rgb_res.center_norm.1).abs();
+                    let dx = (ir_center.0 - rgb_center.0).abs();
+                    let dy = (ir_center.1 - rgb_center.1).abs();
 
                     if rgb_sim >= cfg.rgb_threshold
                         && rgb_anchor_sim >= cfg.adaptive_anchor_floor
@@ -290,8 +427,14 @@ fn verify_user(
                                 passed: true,
                                 ir_sim: best_ir,
                                 rgb_sim: best_rgb,
+                                ear: last_ear,
+                                liveness: last_live,
                                 skew_ms: last_skew,
-                                mode: "simultaneous_ir_rgb_biohash",
+                                mode: if use_npu {
+                                    "npu_r50_ir_rgb_liveness_attention"
+                                } else {
+                                    "simultaneous_ir_rgb_biohash"
+                                },
                                 learned,
                             });
                         }
@@ -321,8 +464,14 @@ fn verify_user(
                             passed: true,
                             ir_sim: best_ir,
                             rgb_sim: best_rgb,
+                            ear: last_ear,
+                            liveness: last_live,
                             skew_ms: last_skew,
-                            mode: "dark_active_ir_biohash",
+                            mode: if use_npu {
+                                "npu_r50_dark_active_ir_attention"
+                            } else {
+                                "dark_active_ir_biohash"
+                            },
                             learned: false,
                         });
                     }
@@ -337,8 +486,10 @@ fn verify_user(
                         passed: true,
                         ir_sim: best_ir,
                         rgb_sim: -1.0,
+                        ear: last_ear,
+                        liveness: -1.0,
                         skew_ms: 0.0,
-                        mode: "ir_only_biohash",
+                        mode: if use_npu { "npu_r50_ir_only_attention" } else { "ir_only_biohash" },
                         learned: false,
                     });
                 }
@@ -348,11 +499,54 @@ fn verify_user(
                 thread::sleep(Duration::from_millis(25));
                 continue;
             };
-            if let Some(mut rgb_res) =
-                pipe.detect_and_encode(&rgb_frame.rgb, rgb_frame.width, rgb_frame.height, 0.55)?
-            {
-                let mut rgb_hash = compute_biohash(&rgb_res.embedding, &bank.salt);
-                zeroize_f32(&mut rgb_res.embedding);
+            if let Some((rgb_det, _, mut rgb_emb)) = engines.detect_and_encode_best(
+                &rgb_frame.rgb,
+                rgb_frame.width,
+                rgb_frame.height,
+                0.55,
+            )? {
+                if cfg.attention_enabled {
+                    if let Some(ref mut npu) = engines.npu {
+                        if let Ok(att) = npu.check_attention(
+                            &rgb_frame.rgb,
+                            rgb_frame.width,
+                            rgb_frame.height,
+                            [rgb_det.x1, rgb_det.y1, rgb_det.x2, rgb_det.y2],
+                            &rgb_det.kps,
+                        ) {
+                            last_ear = att.ear;
+                            if att.ear < cfg.attention_ear_min
+                                || att.yaw > cfg.attention_yaw_max
+                            {
+                                zeroize_f32(&mut rgb_emb);
+                                single_hits = 0;
+                                thread::sleep(Duration::from_millis(40));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if cfg.liveness_enabled {
+                    if let Some(ref mut npu) = engines.npu {
+                        if let Ok(liv) = npu.check_liveness_rgb(
+                            &rgb_frame.rgb,
+                            rgb_frame.width,
+                            rgb_frame.height,
+                            [rgb_det.x1, rgb_det.y1, rgb_det.x2, rgb_det.y2],
+                        ) {
+                            last_live = liv.prob_real;
+                            if liv.prob_real < cfg.liveness_min_prob {
+                                zeroize_f32(&mut rgb_emb);
+                                single_hits = 0;
+                                thread::sleep(Duration::from_millis(40));
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                let mut rgb_hash = compute_biohash(&rgb_emb, &bank.salt);
+                zeroize_f32(&mut rgb_emb);
                 let rgb_anchor_sim = max_biohash_similarity(&rgb_anchor_hashes, &rgb_hash);
                 let rgb_adapt_sim = if rgb_adapt_hashes.is_empty() {
                     -1.0
@@ -369,8 +563,14 @@ fn verify_user(
                             passed: true,
                             ir_sim: -1.0,
                             rgb_sim: best_rgb,
+                            ear: last_ear,
+                            liveness: last_live,
                             skew_ms: 0.0,
-                            mode: "rgb_only_biohash",
+                            mode: if use_npu {
+                                "npu_r50_rgb_liveness_attention"
+                            } else {
+                                "rgb_only_biohash"
+                            },
                             learned: false,
                         });
                     }
@@ -386,6 +586,8 @@ fn verify_user(
         passed: false,
         ir_sim: best_ir,
         rgb_sim: best_rgb,
+        ear: last_ear,
+        liveness: last_live,
         skew_ms: last_skew,
         mode: "no_match",
         learned: false,
@@ -463,14 +665,22 @@ fn run_fingerprint_branch(
     }
 }
 
-fn run_socket_daemon(cfg: Config) {
+fn run_oneshot_socket_daemon(cfg: Config) {
     let dup_fd = unsafe { dup(0) };
     if dup_fd < 0 {
         std::process::exit(1);
     }
+    let engines = match WarmEngines::load(&cfg) {
+        Ok(e) => Arc::new(Mutex::new(e)),
+        Err(e) => {
+            eprintln!("faceid-authd: failed to load models: {e}");
+            std::process::exit(1);
+        }
+    };
     let mut stream = unsafe { UnixStream::from_raw_fd(dup_fd) };
     let ok = handle_socket_client(
         &cfg,
+        &engines,
         stream.try_clone().unwrap_or_else(|_| std::process::exit(1)),
     );
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
@@ -478,7 +688,52 @@ fn run_socket_daemon(cfg: Config) {
     let _ = stream.flush();
 }
 
-fn handle_socket_client(cfg: &Config, mut stream: UnixStream) -> bool {
+/// Persistent socket-activated daemon (`Accept=no`, `LISTEN_FDS=1` on fd 3).
+/// Keeps Intel NPU models (ResNet50 + 2d106det + MiniFASNetV2) permanently warm in RAM/NPU.
+fn run_persistent_daemon(cfg: Config) -> Result<(), String> {
+    let t0 = Instant::now();
+    let engines = Arc::new(Mutex::new(WarmEngines::load(&cfg)?));
+    let has_npu = engines.lock().unwrap().npu.is_some();
+    eprintln!(
+        "faceid-authd: persistent daemon ready in {:.2}s (npu_5layer={})",
+        t0.elapsed().as_secs_f64(),
+        has_npu
+    );
+
+    let listener = if std::env::var("LISTEN_FDS")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0)
+        >= 1
+    {
+        unsafe { UnixListener::from_raw_fd(3) }
+    } else {
+        if let Some(parent) = Path::new(&cfg.socket_path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&cfg.socket_path);
+        UnixListener::bind(&cfg.socket_path)
+            .map_err(|e| format!("failed to bind {}: {e}", cfg.socket_path))?
+    };
+
+    for conn in listener.incoming() {
+        let Ok(mut stream) = conn else { continue };
+        let ok = match stream.try_clone() {
+            Ok(cloned) => handle_socket_client(&cfg, &engines, cloned),
+            Err(_) => false,
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.write_all(if ok { b"OK\n" } else { b"FAIL\n" });
+        let _ = stream.flush();
+    }
+    Ok(())
+}
+
+fn handle_socket_client(
+    cfg: &Config,
+    engines: &Arc<Mutex<WarmEngines>>,
+    mut stream: UnixStream,
+) -> bool {
     let fd = stream.as_raw_fd();
     let caller_uid = match peer_uid(fd) {
         Ok(u) => u,
@@ -516,7 +771,6 @@ fn handle_socket_client(cfg: &Config, mut stream: UnixStream) -> bool {
         return false;
     }
 
-    // Security check: only root or the target user's own session may request auth for `username`.
     if caller_uid != 0 {
         match lookup_user_uid(&username) {
             Some(target_uid) if target_uid == caller_uid => {}
@@ -541,6 +795,7 @@ fn handle_socket_client(cfg: &Config, mut stream: UnixStream) -> bool {
 
     let cfg_face = cfg.clone();
     let user_face = username.clone();
+    let eng_face = Arc::clone(engines);
     let t_face = {
         let s = Arc::clone(&stop);
         let w = Arc::clone(&winner);
@@ -556,21 +811,23 @@ fn handle_socket_client(cfg: &Config, mut stream: UnixStream) -> bool {
             let Ok(_lock) = acquire_camera_lock(&cfg_face.lock_path) else {
                 return;
             };
-            match verify_user(&cfg_face, vault.as_ref(), &user_face, &mut bank, true, &s) {
+            let mut eng = eng_face.lock().unwrap();
+            match verify_user(&cfg_face, &mut eng, vault.as_ref(), &user_face, &mut bank, true, &s)
+            {
                 Ok(out) if out.passed => {
                     let mut guard = w.lock().unwrap();
                     if guard.is_none() {
                         *guard = Some(format!(
-                            "{}(IR_bh={:.3},RGB_bh={:.3},skew={:.0}ms,learned={})",
-                            out.mode, out.ir_sim, out.rgb_sim, out.skew_ms, out.learned
+                            "{}(IR_bh={:.3},RGB_bh={:.3},EAR={:.2},live={:.2},skew={:.0}ms,learned={})",
+                            out.mode, out.ir_sim, out.rgb_sim, out.ear, out.liveness, out.skew_ms, out.learned
                         ));
                     }
                     s.store(true, Ordering::Release);
                 }
                 Ok(out) => {
                     eprintln!(
-                        "faceid-authd: face not matched for {user_face} (best IR_bh={:.3}, RGB_bh={:.3})",
-                        out.ir_sim, out.rgb_sim
+                        "faceid-authd: face not matched for {user_face} (IR_bh={:.3}, RGB_bh={:.3}, EAR={:.2}, live={:.2})",
+                        out.ir_sim, out.rgb_sim, out.ear, out.liveness
                     );
                 }
                 Err(e) => eprintln!("faceid-authd: face error: {e}"),
@@ -616,6 +873,8 @@ fn cli_detect() {
     let r = detect_hardware();
     println!("=== faceid-rs Hardware Detection ===");
     println!("TPM 2.0 (systemd-creds): {}", if r.has_tpm2 { "YES" } else { "NO (will fallback to host key)" });
+    println!("Intel NPU (/dev/accel0): {}", if Path::new("/dev/accel/accel0").exists() { "DETECTED" } else { "not found" });
+    println!("OpenVINO NPU compiled:   {}", if has_compiled_npu_support() { "YES" } else { "NO" });
     println!("Intel IPU6 HM1092 IR:    {}", if r.has_hm1092_ipu { "DETECTED" } else { "not found" });
     println!("DIOO5644 IR Emitter:     {}", if r.has_dio5644_emitter { "DETECTED" } else { "not found" });
     println!("V4L2 devices:");
@@ -633,7 +892,7 @@ fn cli_detect() {
 fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Result<(), String> {
     validate_username(username)?;
     let vault = open_vault(cfg);
-    let mut pipe = load_pipeline(cfg)?;
+    let mut engines = WarmEngines::load(cfg)?;
     let mut bank = match vault.load(username, false) {
         Ok(b) => b,
         Err(_) => ProfileBank::new_empty()?,
@@ -655,13 +914,21 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
             if last_cap.elapsed() < Duration::from_millis(400) {
                 continue;
             }
-            if let Some(mut res) = pipe.detect_and_encode(&frame.rgb, frame.width, frame.height, 0.55)? {
+            if let Some((det, _, mut emb)) =
+                engines.detect_and_encode_best(&frame.rgb, frame.width, frame.height, 0.55)?
+            {
                 let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                let hash = compute_biohash(&res.embedding, &bank.salt);
-                zeroize_f32(&mut res.embedding);
+                let hash = compute_biohash(&emb, &bank.salt);
+                zeroize_f32(&mut emb);
                 collected.push((ts, hash));
                 last_cap = Instant::now();
-                println!("PROGRESS ir {}/{} score={:.3}", collected.len(), count, res.det.score);
+                println!(
+                    "PROGRESS ir {}/{} score={:.3} engine={}",
+                    collected.len(),
+                    count,
+                    det.score,
+                    if engines.npu.is_some() { "npu_r50" } else { "cpu_mbf" }
+                );
             }
         }
         if collected.is_empty() {
@@ -683,13 +950,21 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                 thread::sleep(Duration::from_millis(30));
                 continue;
             }
-            if let Some(mut res) = pipe.detect_and_encode(&frame.rgb, frame.width, frame.height, 0.55)? {
+            if let Some((det, _, mut emb)) =
+                engines.detect_and_encode_best(&frame.rgb, frame.width, frame.height, 0.55)?
+            {
                 let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                let hash = compute_biohash(&res.embedding, &bank.salt);
-                zeroize_f32(&mut res.embedding);
+                let hash = compute_biohash(&emb, &bank.salt);
+                zeroize_f32(&mut emb);
                 collected.push((ts, hash));
                 last_cap = Instant::now();
-                println!("PROGRESS rgb {}/{} score={:.3}", collected.len(), count, res.det.score);
+                println!(
+                    "PROGRESS rgb {}/{} score={:.3} engine={}",
+                    collected.len(),
+                    count,
+                    det.score,
+                    if engines.npu.is_some() { "npu_r50" } else { "cpu_mbf" }
+                );
             }
         }
         if collected.is_empty() {
@@ -718,26 +993,103 @@ fn cli_test(cfg: &Config, username: &str) -> Result<(), String> {
     validate_username(username)?;
     let vault = open_vault(cfg);
     let mut bank = vault.load(username, false)?;
+    let mut engines = WarmEngines::load(cfg)?;
     let stop = AtomicBool::new(false);
     let t0 = Instant::now();
-    let out = verify_user(cfg, vault.as_ref(), username, &mut bank, true, &stop)?;
+    let out = verify_user(cfg, &mut engines, vault.as_ref(), username, &mut bank, true, &stop)?;
     println!(
-        "RESULT {} mode={} elapsed={:.2}s IR_bh={:.3} RGB_bh={:.3} skew={:.0}ms learned={}",
+        "RESULT {} mode={} elapsed={:.2}s IR_bh={:.3} RGB_bh={:.3} EAR={:.2} live={:.2} skew={:.0}ms learned={}",
         if out.passed { "OK" } else { "FAIL" },
         out.mode,
         t0.elapsed().as_secs_f64(),
         out.ir_sim,
         out.rgb_sim,
+        out.ear,
+        out.liveness,
         out.skew_ms,
         out.learned
     );
     if out.passed { Ok(()) } else { Err("verification failed".to_string()) }
 }
 
+fn cli_probe(cfg: &Config) -> Result<(), String> {
+    let mut engines = WarmEngines::load(cfg)?;
+    println!("Engine: {}", if engines.npu.is_some() { "Intel NPU 5-Layer (ResNet50 + 2d106det + MiniFASNetV2)" } else { "CPU MobileFaceNet (SCRFD + ArcFace)" });
+
+    let rgb_src = open_rgb_source(cfg).ok().flatten();
+    let mut ir_src = open_ir_source(cfg).ok().flatten();
+    if let Some(ref mut ir) = ir_src {
+        let _ = ir.read_frame(300);
+        for _ in 0..8 {
+            ir.trigger_emitter_if_ready();
+            let Some(frame) = ir.read_frame(300) else { continue };
+            if ir.has_active_emitter() && frame.metric < ir.min_illuminated_span() {
+                continue;
+            }
+            if let Some((det, _, _)) =
+                engines.pipe.detect_and_align_nchw(&frame.rgb, frame.width, frame.height, 0.55)?
+            {
+                println!("IR face: score={:.3}", det.score);
+                if let Some(ref mut npu) = engines.npu {
+                    let att = npu.check_attention(
+                        &frame.rgb,
+                        frame.width,
+                        frame.height,
+                        [det.x1, det.y1, det.x2, det.y2],
+                        &det.kps,
+                    )?;
+                    println!(
+                        "IR Attention: EAR={:.3} yaw={:.3} passed={}",
+                        att.ear, att.yaw, att.passed
+                    );
+                }
+                break;
+            }
+        }
+    }
+    if let Some(ref rgb) = rgb_src {
+        for _ in 0..20 {
+            let Some(frame) = rgb.latest_frame() else {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            if let Some((det, _, _)) =
+                engines.pipe.detect_and_align_nchw(&frame.rgb, frame.width, frame.height, 0.55)?
+            {
+                println!("RGB face: score={:.3} luma={:.1}", det.score, frame.metric);
+                if let Some(ref mut npu) = engines.npu {
+                    let liv = npu.check_liveness_rgb(
+                        &frame.rgb,
+                        frame.width,
+                        frame.height,
+                        [det.x1, det.y1, det.x2, det.y2],
+                    )?;
+                    println!(
+                        "RGB Liveness (MiniFASNetV2): prob_real={:.4} passed={}",
+                        liv.prob_real, liv.passed
+                    );
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Ok(())
+}
+
 fn cli_status(cfg: &Config, username: Option<&str>) {
     let vault = open_vault(cfg);
+    let dir = cfg.models_dir.trim_end_matches('/');
+    let npu_models = Path::new(&format!("{dir}/w600k_r50.onnx")).exists()
+        && Path::new(&format!("{dir}/2d106det.onnx")).exists()
+        && Path::new(&format!("{dir}/minifasnet_v2.onnx")).exists();
     println!("Vault backend: {}", vault.backend_name());
     println!("TPM 2.0 ready: {}", has_tpm2());
+    println!("Intel NPU dev: {}", Path::new("/dev/accel/accel0").exists());
+    println!(
+        "NPU 5-layer:   {}",
+        cfg.npu_enabled && has_compiled_npu_support() && npu_models
+    );
     println!("Models dir:    {}", cfg.models_dir);
     if let Some(u) = username {
         match vault.load(u, false) {
@@ -755,8 +1107,10 @@ fn cli_status(cfg: &Config, username: Option<&str>) {
 
 fn print_usage() {
     eprintln!("Usage:");
-    eprintln!("  faceid-authd                          (systemd socket daemon mode)");
-    eprintln!("  faceid-authd detect                   (probe IR/RGB/TPM2 hardware)");
+    eprintln!("  faceid-authd serve                    (persistent systemd socket daemon, Accept=no)");
+    eprintln!("  faceid-authd                          (one-shot systemd socket daemon, Accept=yes)");
+    eprintln!("  faceid-authd detect                   (probe IR/RGB/NPU/TPM2 hardware)");
+    eprintln!("  faceid-authd probe                    (live NPU Attention + MiniFASNetV2 probe)");
     eprintln!("  faceid-authd enroll <user> <ir|rgb> [count]");
     eprintln!("  faceid-authd test <user>");
     eprintln!("  faceid-authd revoke <user>            (delete & revoke user BioHash template)");
@@ -769,15 +1123,17 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     if args.len() < 2 {
-        run_socket_daemon(cfg);
+        run_oneshot_socket_daemon(cfg);
         return;
     }
 
     let res = match args[1].as_str() {
+        "serve" | "--serve-loop" => run_persistent_daemon(cfg),
         "detect" => {
             cli_detect();
             Ok(())
         }
+        "probe" => cli_probe(&cfg),
         "enroll" => {
             let Some(user) = args.get(2) else {
                 print_usage();

@@ -69,6 +69,14 @@ pub struct Config {
     pub adaptive_rgb_anchor_min: f32,
     pub adaptive_novelty_max_sim: f32,
     pub adaptive_anchor_floor: f32,
+
+    pub npu_enabled: bool,
+    pub npu_cache_dir: String,
+    pub attention_enabled: bool,
+    pub attention_ear_min: f32,
+    pub attention_yaw_max: f32,
+    pub liveness_enabled: bool,
+    pub liveness_min_prob: f32,
 }
 
 impl Default for Config {
@@ -105,6 +113,14 @@ impl Default for Config {
             adaptive_rgb_anchor_min: 0.64,
             adaptive_novelty_max_sim: 0.88,
             adaptive_anchor_floor: 0.40,
+
+            npu_enabled: true,
+            npu_cache_dir: "/var/cache/faceid-npu".to_string(),
+            attention_enabled: true,
+            attention_ear_min: 0.22,
+            attention_yaw_max: 0.36,
+            liveness_enabled: true,
+            liveness_min_prob: 0.45,
         }
     }
 }
@@ -240,6 +256,26 @@ impl Config {
             }
             "adaptive.anchor_floor" => {
                 if let Ok(x) = val.parse() { self.adaptive_anchor_floor = x; }
+            }
+
+            "npu.enabled" | "security.npu_enabled" => {
+                if let Ok(x) = val.parse() { self.npu_enabled = x; }
+            }
+            "npu.cache_dir" | "security.npu_cache_dir" => self.npu_cache_dir = val.to_string(),
+            "security.attention_enabled" | "npu.attention_enabled" => {
+                if let Ok(x) = val.parse() { self.attention_enabled = x; }
+            }
+            "security.attention_ear_min" | "npu.attention_ear_min" => {
+                if let Ok(x) = val.parse() { self.attention_ear_min = x; }
+            }
+            "security.attention_yaw_max" | "npu.attention_yaw_max" => {
+                if let Ok(x) = val.parse() { self.attention_yaw_max = x; }
+            }
+            "security.liveness_enabled" | "npu.liveness_enabled" => {
+                if let Ok(x) = val.parse() { self.liveness_enabled = x; }
+            }
+            "security.liveness_min_prob" | "npu.liveness_min_prob" => {
+                if let Ok(x) = val.parse() { self.liveness_min_prob = x; }
             }
             _ => {}
         }

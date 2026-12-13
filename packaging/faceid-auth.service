@@ -1,0 +1,25 @@
+[Unit]
+Description=faceid-rs Persistent Intel NPU Biometric Authentication Daemon
+Requires=faceid-auth.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/faceid-authd serve
+StandardError=journal
+Restart=on-failure
+RestartSec=2
+UMask=0077
+Environment=PATH=/usr/bin:/usr/local/bin LANG=C.UTF-8
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ReadWritePaths=/run/faceid-rs /var/lib/faceid-rs /var/cache/faceid-npu /sys/bus/i2c/devices/i2c-DIOO5644:00/pulse
+
+[Install]
+WantedBy=multi-user.target

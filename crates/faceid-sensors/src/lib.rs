@@ -78,8 +78,10 @@ pub fn open_rgb_source(cfg: &Config) -> Result<Option<Box<dyn RgbSource>>, Strin
                     &cfg.libcamera_name,
                 )?)));
             }
-            if let Ok(stream) = gst_streams::LiveRgbStream::start_v4l2(&cfg.rgb_device) {
-                return Ok(Some(Box::new(stream)));
+            if !detect::detect_hardware().has_hm1092_ipu {
+                if let Ok(stream) = gst_streams::LiveRgbStream::start_v4l2(&cfg.rgb_device) {
+                    return Ok(Some(Box::new(stream)));
+                }
             }
             Ok(Some(Box::new(gst_streams::LiveRgbStream::start_libcamera(
                 "",

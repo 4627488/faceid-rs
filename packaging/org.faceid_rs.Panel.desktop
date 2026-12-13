@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Face ID
+Name[zh_CN]=面容识别控制面板
+Comment=Manage pure-Rust Intel NPU Face ID, enrollment, and TPM 2.0 BioHash templates
+Comment[zh_CN]=管理纯 Rust NPU 红外+RGB 双摄面容识别与 TPM 2.0 生物模板
+Exec=/usr/local/bin/faceid-panel
+Icon=camera-web
+Terminal=false
+Categories=Settings;Security;System;GTK;
+Keywords=face;faceid;biometric;ir;npu;tpm;unlock;面容;人脸;
+StartupWMClass=org.faceid_rs.Panel

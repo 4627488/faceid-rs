@@ -76,6 +76,78 @@ impl FacePipeline {
         })
     }
 
+    /// Detect single valid face and return Umeyama-aligned 112x112 NCHW float buffer for NPU ResNet50.
+    pub fn detect_and_align_nchw(
+        &mut self,
+        rgb: &[u8],
+        width: usize,
+        height: usize,
+        min_score: f32,
+    ) -> Result<Option<(FaceDetection, (f64, f64), Vec<f32>)>, String> {
+        let dets = self.detect_faces(rgb, width, height, min_score)?;
+        if dets.len() != 1 {
+            return Ok(None);
+        }
+        let det = dets[0].clone();
+        let eye_dx = det.kps[1].0 - det.kps[0].0;
+        let eye_dy = det.kps[1].1 - det.kps[0].1;
+        let eye_span = (eye_dx * eye_dx + eye_dy * eye_dy).sqrt();
+        if eye_span < 24.0 {
+            return Ok(None);
+        }
+        self.fill_aligned_nchw(rgb, width, height, &det.kps);
+        let cx = ((det.x1 + det.x2) * 0.5) as f64 / (width.max(1) as f64);
+        let cy = ((det.y1 + det.y2) * 0.5) as f64 / (height.max(1) as f64);
+        Ok(Some((det, (cx, cy), self.rec_input.clone())))
+    }
+
+    fn fill_aligned_nchw(
+        &mut self,
+        rgb: &[u8],
+        width: usize,
+        height: usize,
+        kps: &[(f32, f32); 5],
+    ) {
+        let mut dst = [(0.0f64, 0.0f64); 5];
+        for i in 0..5 {
+            dst[i] = (kps[i].0 as f64, kps[i].1 as f64);
+        }
+        let (a, b, tx, ty) = fit_similarity_2d(&ARCFACE_DST, &dst);
+        let plane = REC_SIZE * REC_SIZE;
+        let max_x = (width - 1) as f64;
+        let max_y = (height - 1) as f64;
+
+        for y in 0..REC_SIZE {
+            let yf = y as f64;
+            for x in 0..REC_SIZE {
+                let xf = x as f64;
+                let sx = (a * xf - b * yf + tx).clamp(0.0, max_x - 1.001);
+                let sy = (b * xf + a * yf + ty).clamp(0.0, max_y - 1.001);
+                let x0 = sx.floor() as usize;
+                let y0 = sy.floor() as usize;
+                let wx = (sx - x0 as f64) as f32;
+                let wy = (sy - y0 as f64) as f32;
+                let wx0 = 1.0 - wx;
+                let wy0 = 1.0 - wy;
+
+                let i00 = (y0 * width + x0) * 3;
+                let i01 = (y0 * width + x0 + 1) * 3;
+                let i10 = ((y0 + 1) * width + x0) * 3;
+                let i11 = ((y0 + 1) * width + x0 + 1) * 3;
+
+                let dst_idx = y * REC_SIZE + x;
+                for c in 0..3 {
+                    let v00 = rgb[i00 + c] as f32;
+                    let v01 = rgb[i01 + c] as f32;
+                    let v10 = rgb[i10 + c] as f32;
+                    let v11 = rgb[i11 + c] as f32;
+                    let val = (v00 * wx0 + v01 * wx) * wy0 + (v10 * wx0 + v11 * wx) * wy;
+                    self.rec_input[c * plane + dst_idx] = (val - 127.5) / 127.5;
+                }
+            }
+        }
+    }
+
     /// Detect faces on an RGB u8 image (`width x height x 3`) and extract a 512D ArcFace embedding
     /// if exactly ONE valid frontal face is present.
     pub fn detect_and_encode(
