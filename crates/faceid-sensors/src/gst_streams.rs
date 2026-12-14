@@ -97,6 +97,11 @@ impl LiveRgbStream {
         mirror_and_gamma: bool,
         xdg_runtime_dir: &str,
     ) -> Result<Self, String> {
+        let gst_cache = if Path::new("/var/cache/faceid-npu").exists() {
+            "/var/cache/faceid-npu"
+        } else {
+            "/tmp"
+        };
         let mut child = Command::new("/usr/bin/gst-launch-1.0")
             .args(args)
             .stdin(Stdio::null())
@@ -105,7 +110,7 @@ impl LiveRgbStream {
             .env("PATH", "/usr/bin:/usr/local/bin")
             .env("LANG", "C.UTF-8")
             .env("HOME", "/tmp")
-            .env("XDG_CACHE_HOME", "/tmp")
+            .env("XDG_CACHE_HOME", gst_cache)
             .env("XDG_RUNTIME_DIR", xdg_runtime_dir)
             .spawn()
             .map_err(|e| format!("spawn gst-launch-1.0 ({backend}) failed: {e}"))?;
