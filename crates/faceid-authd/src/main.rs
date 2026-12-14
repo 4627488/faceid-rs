@@ -25,7 +25,7 @@ use faceid_core::biohash::{
 use faceid_core::config::{Config, DEFAULT_CONFIG_PATH};
 use faceid_core::profile::ProfileBank;
 use faceid_onnx::{EMBEDDING_DIM, FaceDetection, FacePipeline, NpuAuthEngine, has_compiled_npu_support};
-use faceid_sensors::{detect::detect_hardware, open_ir_source, open_rgb_source};
+use faceid_sensors::{detect::detect_hardware, open_ir_source, open_rgb_source, open_rgb_source_for_uid};
 use faceid_vault::{TemplateVault, has_tpm2, open_vault, validate_username};
 
 const SOL_SOCKET: c_int = 1;
@@ -261,9 +261,12 @@ fn verify_user(
     let ir_adapt_hashes: Vec<BioHash> = bank.ir_adaptive.iter().map(|(_, h)| *h).collect();
     let rgb_adapt_hashes: Vec<BioHash> = bank.rgb_adaptive.iter().map(|(_, h)| *h).collect();
 
-    // Open RGB first (required by Intel IPU6 pipelines), then open IR simultaneously.
+    // Open RGB first (via PipeWire if user session active to share with wireplumber, else libcamera),
+    // then open IR simultaneously.
+    let t_prep = Instant::now();
+    let target_uid = lookup_user_uid(username);
     let rgb_src = if !rgb_anchor_hashes.is_empty() {
-        open_rgb_source(cfg).ok().flatten()
+        open_rgb_source_for_uid(cfg, target_uid).ok().flatten()
     } else {
         None
     };
@@ -293,6 +296,12 @@ fn verify_user(
     }
 
     write_stage("scanning");
+    eprintln!(
+        "faceid-authd: sensors ready in {:.2}s (rgb={} ir={})",
+        t_prep.elapsed().as_secs_f64(),
+        rgb_src.as_ref().map(|s| s.backend_name()).unwrap_or("none"),
+        ir_src.as_ref().map(|s| s.backend_name()).unwrap_or("none")
+    );
 
     let use_npu = engines.npu.is_some();
     let deadline = Instant::now() + Duration::from_secs(cfg.face_timeout_secs);
@@ -1106,7 +1115,7 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
     let mut last_cap = Instant::now() - Duration::from_secs(2);
 
     if sensor == "both" {
-        let rgb_opt = open_rgb_source(cfg).ok().flatten();
+        let rgb_opt = open_rgb_source_for_uid(cfg, lookup_user_uid(username)).ok().flatten();
         let mut ir_opt = open_ir_source(cfg).ok().flatten();
         if ir_opt.is_none() && rgb_opt.is_none() {
             return Err("no usable IR or RGB sensor available".to_string());

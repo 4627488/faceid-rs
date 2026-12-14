@@ -64,16 +64,52 @@ impl IrSource for ipu_hm1092::Hm1092IrCamera {
 }
 
 pub fn open_rgb_source(cfg: &Config) -> Result<Option<Box<dyn RgbSource>>, String> {
+    open_rgb_source_for_uid(cfg, None)
+}
+
+fn pipewire_libcamera_target(libcamera_name: &str) -> String {
+    if libcamera_name.is_empty() {
+        return String::new();
+    }
+    // PipeWire's spa-libcamera names nodes as `libcamera_input.<name_with_backslash_replaced_by_underscore>`
+    let normalized = libcamera_name.replace("\\\\", "\\");
+    format!("libcamera_input.{}", normalized.replace('\\', "_"))
+}
+
+pub fn open_rgb_source_for_uid(
+    cfg: &Config,
+    target_uid: Option<u32>,
+) -> Result<Option<Box<dyn RgbSource>>, String> {
+    let try_pw = |cam_name: &str| -> Option<Box<dyn RgbSource>> {
+        let uid = target_uid?;
+        let rt_dir = format!("/run/user/{uid}");
+        if !std::path::Path::new(&format!("{rt_dir}/pipewire-0")).exists() {
+            return None;
+        }
+        let target = pipewire_libcamera_target(cam_name);
+        gst_streams::LiveRgbStream::start_pipewire(&target, &rt_dir)
+            .ok()
+            .map(|s| Box::new(s) as Box<dyn RgbSource>)
+    };
+
     match cfg.rgb_backend {
         RgbBackend::Disabled => Ok(None),
         RgbBackend::UvcV4l2 => Ok(Some(Box::new(gst_streams::LiveRgbStream::start_v4l2(
             &cfg.rgb_device,
         )?))),
-        RgbBackend::Libcamera => Ok(Some(Box::new(gst_streams::LiveRgbStream::start_libcamera(
-            &cfg.libcamera_name,
-        )?))),
+        RgbBackend::Libcamera => {
+            if let Some(pw) = try_pw(&cfg.libcamera_name) {
+                return Ok(Some(pw));
+            }
+            Ok(Some(Box::new(gst_streams::LiveRgbStream::start_libcamera(
+                &cfg.libcamera_name,
+            )?)))
+        }
         RgbBackend::Auto => {
             if !cfg.libcamera_name.is_empty() {
+                if let Some(pw) = try_pw(&cfg.libcamera_name) {
+                    return Ok(Some(pw));
+                }
                 return Ok(Some(Box::new(gst_streams::LiveRgbStream::start_libcamera(
                     &cfg.libcamera_name,
                 )?)));
@@ -82,6 +118,9 @@ pub fn open_rgb_source(cfg: &Config) -> Result<Option<Box<dyn RgbSource>>, Strin
                 if let Ok(stream) = gst_streams::LiveRgbStream::start_v4l2(&cfg.rgb_device) {
                     return Ok(Some(Box::new(stream)));
                 }
+            }
+            if let Some(pw) = try_pw("") {
+                return Ok(Some(pw));
             }
             Ok(Some(Box::new(gst_streams::LiveRgbStream::start_libcamera(
                 "",

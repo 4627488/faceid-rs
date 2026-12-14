@@ -25,6 +25,25 @@ pub struct LiveRgbStream {
 }
 
 impl LiveRgbStream {
+    pub fn start_pipewire(target_object: &str, runtime_dir: &str) -> Result<Self, String> {
+        let mut args: Vec<String> = vec!["-q".into(), "pipewiresrc".into()];
+        if !target_object.is_empty() {
+            args.push(format!("target-object={target_object}"));
+        }
+        args.extend([
+            "!".into(),
+            "videoconvert".into(),
+            "!".into(),
+            "videoscale".into(),
+            "!".into(),
+            format!("video/x-raw,format=RGB,width={STREAM_WIDTH},height={STREAM_HEIGHT}"),
+            "!".into(),
+            "fdsink".into(),
+            "fd=1".into(),
+        ]);
+        Self::spawn_gst_with_env("pipewire_rgb", &args, true, runtime_dir)
+    }
+
     pub fn start_libcamera(camera_name: &str) -> Result<Self, String> {
         let mut args: Vec<String> = vec!["-q".into(), "libcamerasrc".into()];
         if !camera_name.is_empty() {
@@ -69,6 +88,15 @@ impl LiveRgbStream {
     }
 
     fn spawn_gst(backend: &'static str, args: &[String], mirror_and_gamma: bool) -> Result<Self, String> {
+        Self::spawn_gst_with_env(backend, args, mirror_and_gamma, "/tmp")
+    }
+
+    fn spawn_gst_with_env(
+        backend: &'static str,
+        args: &[String],
+        mirror_and_gamma: bool,
+        xdg_runtime_dir: &str,
+    ) -> Result<Self, String> {
         let mut child = Command::new("/usr/bin/gst-launch-1.0")
             .args(args)
             .stdin(Stdio::null())
@@ -78,7 +106,7 @@ impl LiveRgbStream {
             .env("LANG", "C.UTF-8")
             .env("HOME", "/tmp")
             .env("XDG_CACHE_HOME", "/tmp")
-            .env("XDG_RUNTIME_DIR", "/tmp")
+            .env("XDG_RUNTIME_DIR", xdg_runtime_dir)
             .spawn()
             .map_err(|e| format!("spawn gst-launch-1.0 ({backend}) failed: {e}"))?;
 

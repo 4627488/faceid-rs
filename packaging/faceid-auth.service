@@ -19,7 +19,7 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
-ReadWritePaths=/run/faceid-rs /var/lib/faceid-rs /var/cache/faceid-npu /sys/bus/i2c/devices/i2c-DIOO5644:00/pulse
+ReadWritePaths=/run/faceid-rs /run/user /var/lib/faceid-rs /var/cache/faceid-npu /sys/bus/i2c/devices/i2c-DIOO5644:00/pulse
 
 [Install]
 WantedBy=multi-user.target
