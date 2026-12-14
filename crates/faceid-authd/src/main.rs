@@ -234,6 +234,19 @@ struct VerifyOutcome {
     learned: bool,
 }
 
+const STAGE_PATH: &str = "/run/faceid-rs/stage";
+
+fn write_stage(stage: &str) {
+    if let Some(parent) = Path::new(STAGE_PATH).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = format!("{STAGE_PATH}.tmp");
+    if std::fs::write(&tmp, stage).is_ok() {
+        let _ = Command::new("/usr/bin/chmod").args(["0644", &tmp]).status();
+        let _ = std::fs::rename(&tmp, STAGE_PATH);
+    }
+}
+
 fn verify_user(
     cfg: &Config,
     engines: &mut WarmEngines,
@@ -278,6 +291,8 @@ fn verify_user(
     if let Some(ref mut ir) = ir_src {
         let _ = ir.read_frame(250);
     }
+
+    write_stage("scanning");
 
     let use_npu = engines.npu.is_some();
     let deadline = Instant::now() + Duration::from_secs(cfg.face_timeout_secs);
@@ -907,6 +922,7 @@ fn handle_socket_client(
         let s = Arc::clone(&stop);
         let w = Arc::clone(&winner);
         thread::spawn(move || {
+            write_stage("preparing");
             let vault = open_vault(&cfg_face);
             let mut bank = match vault.load(&user_face, true) {
                 Ok(b) => b,
@@ -1000,6 +1016,7 @@ fn handle_socket_client(
     let method = winner.lock().unwrap().clone();
     let ok = method.is_some() && still_connected(fd);
     if ok {
+        write_stage("verified");
         eprintln!("faceid-authd: UNLOCKED {username} via {}", method.unwrap());
         if cfg.idle_unload_secs > 0 {
             if let Ok(mut cache) = engines.lock() {
@@ -1007,6 +1024,7 @@ fn handle_socket_client(
             }
         }
     } else {
+        write_stage("idle");
         eprintln!("faceid-authd: ENDED without match for {username}");
     }
     ok
