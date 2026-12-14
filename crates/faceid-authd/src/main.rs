@@ -1076,45 +1076,48 @@ fn cli_detect() {
     }
 }
 
-#[derive(Clone, Copy)]
-enum EnrollPose {
-    Front,
-    Left,
-    Right,
-    Up,
-    Down,
-}
+const SECTORS: [&str; 9] = ["center", "left", "right", "up", "down", "up_left", "up_right", "down_left", "down_right"];
 
-impl EnrollPose {
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Front => "front",
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Up => "up",
-            Self::Down => "down",
-        }
-    }
+/// Classify current head pose into one of 9 3D coverage sectors (center + 8 compass directions)
+/// so the user can smoothly rotate their head in a circle (Apple Face ID style).
+fn classify_pose_sector(kps: &[(f32, f32); 5]) -> Option<usize> {
+    let eye_mid_x = 0.5 * (kps[0].0 + kps[1].0);
+    let eye_mid_y = 0.5 * (kps[0].1 + kps[1].1);
+    let mouth_mid_y = 0.5 * (kps[3].1 + kps[4].1);
+    let eye_dist = ((kps[1].0 - kps[0].0).powi(2) + (kps[1].1 - kps[0].1).powi(2))
+        .sqrt()
+        .max(1.0);
+    let em_dist = (mouth_mid_y - eye_mid_y).max(1.0);
+    let yaw = (kps[2].0 - eye_mid_x) / eye_dist;
+    let pitch = (kps[2].1 - eye_mid_y) / em_dist - 0.50;
 
-    fn matches(self, kps: &[(f32, f32); 5]) -> bool {
-        let eye_mid_x = 0.5 * (kps[0].0 + kps[1].0);
-        let eye_mid_y = 0.5 * (kps[0].1 + kps[1].1);
-        let mouth_mid_y = 0.5 * (kps[3].1 + kps[4].1);
-        let eye_dist = ((kps[1].0 - kps[0].0).powi(2) + (kps[1].1 - kps[0].1).powi(2))
-            .sqrt()
-            .max(1.0);
-        let em_dist = (mouth_mid_y - eye_mid_y).max(1.0);
-        let yaw = (kps[2].0 - eye_mid_x) / eye_dist;
-        let pitch = (kps[2].1 - eye_mid_y) / em_dist;
+    let h = if yaw <= -0.10 {
+        -1
+    } else if yaw >= 0.10 {
+        1
+    } else {
+        0
+    };
+    let v = if pitch <= -0.05 {
+        -1
+    } else if pitch >= 0.05 {
+        1
+    } else {
+        0
+    };
 
-        match self {
-            Self::Front => yaw.abs() <= 0.15 && (0.38..=0.62).contains(&pitch),
-            Self::Left => yaw <= -0.12,
-            Self::Right => yaw >= 0.12,
-            Self::Up => pitch <= 0.45,
-            Self::Down => pitch >= 0.57,
-        }
-    }
+    Some(match (h, v) {
+        (0, 0) => 0,   // center
+        (-1, 0) => 1,  // left
+        (1, 0) => 2,   // right
+        (0, -1) => 3,  // up
+        (0, 1) => 4,   // down
+        (-1, -1) => 5, // up_left
+        (1, -1) => 6,  // up_right
+        (-1, 1) => 7,  // down_left
+        (1, 1) => 8,   // down_right
+        _ => return None,
+    })
 }
 
 fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Result<(), String> {
@@ -1128,7 +1131,7 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
 
     let mut collected_ir: Vec<(u64, BioHash)> = Vec::new();
     let mut collected_rgb: Vec<(u64, BioHash)> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut last_cap = Instant::now() - Duration::from_secs(2);
 
     if sensor == "both" {
@@ -1140,35 +1143,29 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
         if let Some(ref mut ir) = ir_opt {
             let _ = ir.read_frame(300);
         }
-        let pose_plan: Vec<EnrollPose> = [
-            EnrollPose::Front,
-            EnrollPose::Left,
-            EnrollPose::Right,
-            EnrollPose::Up,
-            EnrollPose::Down,
-        ]
-        .into_iter()
-        .cycle()
-        .take(count.clamp(1, 8))
-        .collect();
-        let total = pose_plan.len();
+        let target_sectors = count.clamp(1, SECTORS.len());
+        let mut covered = [false; 9];
+        let mut covered_count = 0usize;
         let eng_name = if engines.npu.is_some() { "npu_r50" } else { "cpu_mbf" };
-        const MAX_DUP_SIM: f32 = 0.90;
+        const MAX_DUP_SIM: f32 = 0.92;
 
-        // Hold last illuminated IR & RGB frames so the live preview NEVER flickers black during IR pulse gaps.
+        // Hold last illuminated IR & RGB frames so live preview NEVER flickers black during IR pulse gaps.
         let mut last_ir_vis: Option<(Vec<u8>, usize, usize, Option<FaceDetection>, Option<Vec<(f32, f32)>>)> = None;
         let mut last_rgb_vis: Option<(Vec<u8>, usize, usize, Option<FaceDetection>, Option<Vec<(f32, f32)>>)> = None;
 
-        let mut stage = 0usize;
-        let mut announced_stage = usize::MAX;
+        let print_remaining = |cov: &[bool; 9], done: usize, tot: usize| {
+            let rem: Vec<&str> = SECTORS
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !cov[*i])
+                .map(|(_, name)| *name)
+                .take(4)
+                .collect();
+            println!("SECTORS {done}/{tot} {}", rem.join(","));
+        };
+        print_remaining(&covered, 0, target_sectors);
 
-        while stage < total && Instant::now() < deadline {
-            let target_pose = pose_plan[stage];
-            if announced_stage != stage {
-                println!("POSE {stage}/{total} {}", target_pose.tag());
-                announced_stage = stage;
-            }
-
+        while covered_count < target_sectors && Instant::now() < deadline {
             let mut cur_ir_sample: Option<(f32, BioHash, [(f32, f32); 5])> = None;
             if let Some(ref mut ir) = ir_opt {
                 ir.trigger_emitter_if_ready();
@@ -1241,14 +1238,13 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                 );
             }
 
-            if last_cap.elapsed() < Duration::from_millis(550) {
+            if last_cap.elapsed() < Duration::from_millis(320) {
                 if ir_opt.is_none() {
-                    thread::sleep(Duration::from_millis(40));
+                    thread::sleep(Duration::from_millis(35));
                 }
                 continue;
             }
 
-            // Require both sensors when both are available; otherwise accept whichever sensor exists.
             let ready = match (ir_opt.is_some(), rgb_opt.is_some()) {
                 (true, true) => cur_ir_sample.is_some() && cur_rgb_sample.is_some(),
                 (true, false) => cur_ir_sample.is_some(),
@@ -1257,22 +1253,24 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
             };
             if !ready {
                 if ir_opt.is_none() {
-                    thread::sleep(Duration::from_millis(40));
+                    thread::sleep(Duration::from_millis(35));
                 }
                 continue;
             }
 
-            // Check pose alignment using RGB keypoints (or IR keypoints if RGB absent)
             let kps = cur_rgb_sample
                 .as_ref()
                 .map(|(_, _, k)| k)
                 .or_else(|| cur_ir_sample.as_ref().map(|(_, _, k)| k))
                 .unwrap();
-            if !target_pose.matches(kps) {
+            let Some(sec_idx) = classify_pose_sector(kps) else {
+                continue;
+            };
+            if covered[sec_idx] {
                 continue;
             }
 
-            // Anti-duplicate novelty check: reject frames that are too similar to already-enrolled poses
+            // Anti-duplicate novelty check: reject frames that are nearly identical to already captured angles
             let ir_existing: Vec<BioHash> = collected_ir.iter().map(|(_, h)| *h).collect();
             let rgb_existing: Vec<BioHash> = collected_rgb.iter().map(|(_, h)| *h).collect();
             let ir_dup = cur_ir_sample
@@ -1283,7 +1281,7 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                 .as_ref()
                 .map(|(_, h, _)| !rgb_existing.is_empty() && max_biohash_similarity(&rgb_existing, h) > MAX_DUP_SIM)
                 .unwrap_or(true);
-            if stage > 0 && ir_dup && rgb_dup {
+            if covered_count > 0 && ir_dup && rgb_dup {
                 continue;
             }
 
@@ -1296,14 +1294,18 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
             if let Some((_, h, _)) = cur_rgb_sample {
                 collected_rgb.push((ts, h));
             }
-            stage += 1;
+            covered[sec_idx] = true;
+            covered_count += 1;
             last_cap = Instant::now();
             println!(
-                "PROGRESS ir+rgb {stage}/{total} pose={} IR={:.3} RGB={:.3} engine={eng_name}",
-                target_pose.tag(),
+                "PROGRESS ir+rgb {covered_count}/{target_sectors} sector={} IR={:.3} RGB={:.3} engine={eng_name}",
+                SECTORS[sec_idx],
                 ir_sc,
                 rgb_sc
             );
+            if covered_count < target_sectors {
+                print_remaining(&covered, covered_count, target_sectors);
+            }
         }
 
         if collected_ir.is_empty() && collected_rgb.is_empty() {
@@ -1312,15 +1314,15 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
         }
         if !collected_ir.is_empty() {
             bank.ir_anchor.extend(collected_ir);
-            if bank.ir_anchor.len() > 12 {
-                let drain = bank.ir_anchor.len() - 12;
+            if bank.ir_anchor.len() > 18 {
+                let drain = bank.ir_anchor.len() - 18;
                 bank.ir_anchor.drain(0..drain);
             }
         }
         if !collected_rgb.is_empty() {
             bank.rgb_anchor.extend(collected_rgb);
-            if bank.rgb_anchor.len() > 12 {
-                let drain = bank.rgb_anchor.len() - 12;
+            if bank.rgb_anchor.len() > 18 {
+                let drain = bank.rgb_anchor.len() - 18;
                 bank.rgb_anchor.drain(0..drain);
             }
         }
@@ -2000,7 +2002,7 @@ fn main() {
                 std::process::exit(2);
             };
             let sensor = args.get(3).map(|s| s.as_str()).unwrap_or("both");
-            let count = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let count = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(9);
             cli_enroll(&cfg, user, sensor, count)
         }
         "test" => {

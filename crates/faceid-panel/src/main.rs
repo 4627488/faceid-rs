@@ -600,21 +600,33 @@ mod app {
 
     fn parse_enroll_progress(line: &str) -> Option<(f64, String)> {
         let s = tr();
-        if let Some(rest) = line.strip_prefix("POSE ") {
+        if let Some(rest) = line.strip_prefix("SECTORS ") {
             let mut parts = rest.split_whitespace();
             let frac_tok = parts.next()?;
-            let pose_tok = parts.next().unwrap_or("front");
+            let rem_tok = parts.next().unwrap_or("");
             let (cur, tot) = frac_tok.split_once('/')?;
             let c: f64 = cur.parse().ok()?;
             let t: f64 = tot.parse().ok()?;
-            let prompt = match pose_tok {
-                "left" => s.pose_left,
-                "right" => s.pose_right,
-                "up" => s.pose_up,
-                "down" => s.pose_down,
-                _ => s.pose_front,
-            };
-            return Some(((c / t.max(1.0)).max(0.05), format!("{} / {} · {prompt}", c as usize + 1, t as usize)));
+            let names: Vec<String> = rem_tok
+                .split(',')
+                .filter(|k| !k.is_empty())
+                .map(|k| match k {
+                    "center" => s.pose_front.to_string(),
+                    "left" => s.pose_left.to_string(),
+                    "right" => s.pose_right.to_string(),
+                    "up" => s.pose_up.to_string(),
+                    "down" => s.pose_down.to_string(),
+                    "up_left" => format!("{}{}", s.pose_left, s.pose_up),
+                    "up_right" => format!("{}{}", s.pose_right, s.pose_up),
+                    "down_left" => format!("{}{}", s.pose_left, s.pose_down),
+                    "down_right" => format!("{}{}", s.pose_right, s.pose_down),
+                    other => other.to_string(),
+                })
+                .collect();
+            return Some((
+                (c / t.max(1.0)).max(0.05),
+                format!("{} / {} · {}：{}", c as usize, t as usize, s.pose_rotate_prefix, names.join(" · ")),
+            ));
         }
         if !line.starts_with("PROGRESS ") {
             return None;
@@ -721,7 +733,7 @@ mod app {
         run_command_async(
             tr().act_enroll,
             "pkexec".to_string(),
-            vec![authd_bin().to_string(), "enroll".to_string(), user, "both".to_string(), "5".to_string()],
+            vec![authd_bin().to_string(), "enroll".to_string(), user, "both".to_string(), "9".to_string()],
             true,
         );
     }
