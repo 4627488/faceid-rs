@@ -261,15 +261,40 @@ fn verify_user(
     let ir_adapt_hashes: Vec<BioHash> = bank.ir_adaptive.iter().map(|(_, h)| *h).collect();
     let rgb_adapt_hashes: Vec<BioHash> = bank.rgb_adaptive.iter().map(|(_, h)| *h).collect();
 
-    // Open RGB first (via PipeWire if user session active to share with wireplumber, else libcamera),
-    // then open IR simultaneously.
+    // Open RGB (PipeWire/libcamera) and IR (HM1092/UVC) concurrently in parallel threads
+    // to cut sensor cold-start latency roughly in half.
     let t_prep = Instant::now();
     let target_uid = lookup_user_uid(username);
-    let rgb_src = if !rgb_anchor_hashes.is_empty() {
-        open_rgb_source_for_uid(cfg, target_uid).ok().flatten()
-    } else {
-        None
-    };
+    let need_rgb = !rgb_anchor_hashes.is_empty();
+    let need_ir = !ir_anchor_hashes.is_empty();
+
+    let (rgb_src, ir_res) = thread::scope(|s| {
+        let rgb_handle = s.spawn(|| {
+            if need_rgb {
+                open_rgb_source_for_uid(cfg, target_uid).ok().flatten()
+            } else {
+                None
+            }
+        });
+        let ir_handle = s.spawn(|| -> Result<Option<Box<dyn faceid_sensors::IrSource>>, String> {
+            if !need_ir {
+                return Ok(None);
+            }
+            // Brief 120ms head start for PipeWire/IPU6 RGB CSI2 link before configuring IR CSI2
+            if need_rgb {
+                thread::sleep(Duration::from_millis(120));
+            }
+            let mut ir = open_ir_source(cfg)?;
+            if let Some(ref mut cam) = ir {
+                let _ = cam.read_frame(250);
+            }
+            Ok(ir)
+        });
+        let rgb = rgb_handle.join().unwrap_or(None);
+        let ir = ir_handle.join().unwrap_or_else(|_| Err("IR init thread panicked".to_string()));
+        (rgb, ir)
+    });
+
     if stop.load(Ordering::Acquire) {
         return Ok(VerifyOutcome {
             passed: false,
@@ -282,17 +307,9 @@ fn verify_user(
             learned: false,
         });
     }
-    let mut ir_src = if !ir_anchor_hashes.is_empty() {
-        open_ir_source(cfg)?
-    } else {
-        None
-    };
+    let mut ir_src = ir_res?;
     if ir_src.is_none() && rgb_src.is_none() {
         return Err("no usable IR or RGB sensor available".to_string());
-    }
-
-    if let Some(ref mut ir) = ir_src {
-        let _ = ir.read_frame(250);
     }
 
     write_stage("scanning");
