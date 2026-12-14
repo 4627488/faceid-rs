@@ -102,6 +102,7 @@ mod app {
         Progress(f64, String),
         Busy(bool),
         Toast(String),
+        NeedRefresh,
         DataRefreshed {
             daemon: String,
             npu: String,
@@ -338,6 +339,32 @@ mod app {
         }
     }
 
+    struct FaceGroup {
+        ts: u64,
+        ir_count: usize,
+        rgb_count: usize,
+    }
+
+    fn group_face_anchors(meta: &FaceMeta) -> Vec<FaceGroup> {
+        let mut groups: Vec<FaceGroup> = Vec::new();
+        for &ts in &meta.ir_anchors {
+            if let Some(g) = groups.iter_mut().find(|g| g.ts.abs_diff(ts) <= 10) {
+                g.ir_count += 1;
+            } else {
+                groups.push(FaceGroup { ts, ir_count: 1, rgb_count: 0 });
+            }
+        }
+        for &ts in &meta.rgb_anchors {
+            if let Some(g) = groups.iter_mut().find(|g| g.ts.abs_diff(ts) <= 10) {
+                g.rgb_count += 1;
+            } else {
+                groups.push(FaceGroup { ts, ir_count: 0, rgb_count: 1 });
+            }
+        }
+        groups.sort_by_key(|g| g.ts);
+        groups
+    }
+
     unsafe fn rebuild_faces_list(list: *mut GtkWidget, meta: Option<&FaceMeta>) {
         let s = tr();
         unsafe {
@@ -347,51 +374,61 @@ mod app {
                 gtk_list_box_append(list, row);
                 return;
             };
-            let anchor_count = m.ir_anchors.len().max(m.rgb_anchors.len());
+            let groups = group_face_anchors(m);
             let adapt_count = m.ir_adaptive.len().max(m.rgb_adaptive.len());
-            if anchor_count == 0 && adapt_count == 0 {
+            if groups.is_empty() && adapt_count == 0 {
                 let (row, _) = make_action_row(s.empty_faces_title, s.empty_faces_sub, None, None);
                 gtk_list_box_append(list, row);
                 return;
             }
 
-            for i in 0..anchor_count {
-                let has_ir = i < m.ir_anchors.len();
-                let has_rgb = i < m.rgb_anchors.len();
-                let ts = m
-                    .ir_anchors
-                    .get(i)
-                    .or_else(|| m.rgb_anchors.get(i))
-                    .copied()
-                    .unwrap_or(0);
-                let title = format!("{} {}", s.face_item_prefix, i + 1);
-                let tag = if has_ir && has_rgb {
+            for (idx, g) in groups.iter().enumerate() {
+                let title = if idx == 0 {
+                    s.face_primary_title.to_string()
+                } else {
+                    format!("{} {}）", s.face_alt_prefix, idx + 1)
+                };
+                let angles = g.ir_count.max(g.rgb_count);
+                let sensor_tag = if g.ir_count > 0 && g.rgb_count > 0 {
                     s.dual_sensor_tag
                 } else {
                     s.single_sensor_tag
                 };
-                let sub = format!("{tag}  ·  {}: {}", s.enrolled_at_prefix, format_unix_ts(ts));
+                let sub = format!(
+                    "{angles} {}  ·  {sensor_tag}  ·  {}: {}",
+                    s.face_angles_unit,
+                    s.enrolled_at_prefix,
+                    format_unix_ts(g.ts)
+                );
                 let (row, btn) =
                     make_action_row(&title, &sub, Some(s.btn_delete), Some("flat"));
                 if let Some(b) = btn {
-                    connect_clicked_with_data(b, on_delete_anchor, i as *mut c_void);
+                    connect_clicked_with_data(b, on_delete_face_group, g.ts as usize as *mut c_void);
                 }
                 gtk_list_box_append(list, row);
             }
 
-            for i in 0..adapt_count {
-                let ts = m
+            if adapt_count > 0 {
+                let latest_ts = m
                     .ir_adaptive
-                    .get(i)
-                    .or_else(|| m.rgb_adaptive.get(i))
+                    .iter()
+                    .chain(m.rgb_adaptive.iter())
                     .copied()
+                    .max()
                     .unwrap_or(0);
-                let title = format!("{} {}", s.adaptive_item_prefix, i + 1);
-                let sub = format!("{}: {}", s.enrolled_at_prefix, format_unix_ts(ts));
-                let (row, btn) =
-                    make_action_row(&title, &sub, Some(s.btn_delete), Some("flat"));
+                let sub = format!(
+                    "{adapt_count} {}  ·  {}",
+                    s.adaptive_samples_unit,
+                    format_unix_ts(latest_ts)
+                );
+                let (row, btn) = make_action_row(
+                    s.adaptive_bank_title,
+                    &sub,
+                    Some(s.btn_reset_adaptive),
+                    Some("flat"),
+                );
                 if let Some(b) = btn {
-                    connect_clicked_with_data(b, on_delete_adaptive, i as *mut c_void);
+                    connect_clicked(b, on_clear_adaptive);
                 }
                 gtk_list_box_append(list, row);
             }
@@ -458,6 +495,7 @@ mod app {
     }
 
     extern "C" fn drain_events_cb(_data: *mut c_void) -> c_int {
+        let mut need_refresh = false;
         UI.with(|cell| {
             let borrow = cell.borrow();
             let Some(ui) = borrow.as_ref() else { return };
@@ -492,6 +530,9 @@ mod app {
                         let toast = adw_toast_new(c.as_ptr());
                         adw_toast_overlay_add_toast(ui.toast_overlay, toast);
                     },
+                    UiEvent::NeedRefresh => {
+                        need_refresh = true;
+                    }
                     UiEvent::DataRefreshed {
                         daemon,
                         npu,
@@ -517,6 +558,9 @@ mod app {
                 }
             }
         });
+        if need_refresh {
+            refresh_all_async();
+        }
         0 // G_SOURCE_REMOVE
     }
 
@@ -704,7 +748,7 @@ mod app {
                 }
             }
             post_event(&tx, UiEvent::Busy(false));
-            refresh_all_async();
+            post_event(&tx, UiEvent::NeedRefresh);
         });
     }
 
@@ -759,8 +803,8 @@ mod app {
         );
     }
 
-    extern "C" fn on_delete_anchor(_btn: *mut GtkWidget, data: *mut c_void) {
-        let idx = data as usize;
+    extern "C" fn on_delete_face_group(_btn: *mut GtkWidget, data: *mut c_void) {
+        let ts = data as usize as u64;
         let user = current_user();
         run_command_async(
             tr().act_delete_face,
@@ -768,17 +812,15 @@ mod app {
             vec![
                 authd_bin().to_string(),
                 "templates".to_string(),
-                "delete".to_string(),
+                "delete-group".to_string(),
                 user,
-                "anchor".to_string(),
-                idx.to_string(),
+                ts.to_string(),
             ],
             false,
         );
     }
 
-    extern "C" fn on_delete_adaptive(_btn: *mut GtkWidget, data: *mut c_void) {
-        let idx = data as usize;
+    extern "C" fn on_clear_adaptive(_btn: *mut GtkWidget, _data: *mut c_void) {
         let user = current_user();
         run_command_async(
             tr().act_delete_face,
@@ -786,10 +828,8 @@ mod app {
             vec![
                 authd_bin().to_string(),
                 "templates".to_string(),
-                "delete".to_string(),
+                "clear-adaptive".to_string(),
                 user,
-                "adaptive".to_string(),
-                idx.to_string(),
             ],
             false,
         );

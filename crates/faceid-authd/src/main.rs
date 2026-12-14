@@ -1526,6 +1526,39 @@ fn cli_templates(cfg: &Config, args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        "delete-group" => {
+            let target_ts: u64 = args
+                .get(4)
+                .and_then(|s| s.parse().ok())
+                .ok_or("usage: faceid-authd templates delete-group <user> <unix_ts>")?;
+            let mut bank = vault.load(user, false)?;
+            let before = bank.ir_anchor.len() + bank.rgb_anchor.len();
+            bank.ir_anchor.retain(|(ts, _)| ts.abs_diff(target_ts) > 10);
+            bank.rgb_anchor.retain(|(ts, _)| ts.abs_diff(target_ts) > 10);
+            let after = bank.ir_anchor.len() + bank.rgb_anchor.len();
+            if before == after {
+                return Err(format!("no face group found near timestamp {target_ts}"));
+            }
+            if bank.ir_anchor.is_empty() && bank.rgb_anchor.is_empty() {
+                vault.revoke(user)?;
+                meta_history::remove_user_meta(&cfg.vault_dir, user);
+                println!("DELETED last face -> revoked vault for '{user}'");
+            } else {
+                vault.save(user, &bank)?;
+                meta_history::write_user_meta(&cfg.vault_dir, user, &bank);
+                println!("DELETED face group ts={target_ts} for '{user}'");
+            }
+            Ok(())
+        }
+        "clear-adaptive" => {
+            let mut bank = vault.load(user, false)?;
+            bank.ir_adaptive.clear();
+            bank.rgb_adaptive.clear();
+            vault.save(user, &bank)?;
+            meta_history::write_user_meta(&cfg.vault_dir, user, &bank);
+            println!("CLEARED adaptive samples for '{user}'");
+            Ok(())
+        }
         "delete" => {
             let kind = args.get(4).map(|s| s.as_str()).unwrap_or("anchor");
             let idx: usize = args
