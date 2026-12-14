@@ -600,45 +600,29 @@ mod app {
 
     fn parse_enroll_progress(line: &str) -> Option<(f64, String)> {
         let s = tr();
-        if let Some(rest) = line.strip_prefix("SECTORS ") {
+        if let Some(rest) = line.strip_prefix("PERCENT ") {
             let mut parts = rest.split_whitespace();
-            let frac_tok = parts.next()?;
+            let pct: f64 = parts.next()?.parse().ok()?;
             let rem_tok = parts.next().unwrap_or("");
-            let (cur, tot) = frac_tok.split_once('/')?;
-            let c: f64 = cur.parse().ok()?;
-            let t: f64 = tot.parse().ok()?;
-            let names: Vec<String> = rem_tok
+            let names: Vec<&str> = rem_tok
                 .split(',')
                 .filter(|k| !k.is_empty())
                 .map(|k| match k {
-                    "center" => s.pose_front.to_string(),
-                    "left" => s.pose_left.to_string(),
-                    "right" => s.pose_right.to_string(),
-                    "up" => s.pose_up.to_string(),
-                    "down" => s.pose_down.to_string(),
-                    "up_left" => format!("{}{}", s.pose_left, s.pose_up),
-                    "up_right" => format!("{}{}", s.pose_right, s.pose_up),
-                    "down_left" => format!("{}{}", s.pose_left, s.pose_down),
-                    "down_right" => format!("{}{}", s.pose_right, s.pose_down),
-                    other => other.to_string(),
+                    "center" => s.pose_front,
+                    "left" => s.pose_left,
+                    "right" => s.pose_right,
+                    "up" => s.pose_up,
+                    "down" => s.pose_down,
+                    _ => "",
                 })
+                .filter(|x| !x.is_empty())
                 .collect();
-            return Some((
-                (c / t.max(1.0)).max(0.05),
-                format!("{} / {} · {}：{}", c as usize, t as usize, s.pose_rotate_prefix, names.join(" · ")),
-            ));
-        }
-        if !line.starts_with("PROGRESS ") {
-            return None;
-        }
-        for tok in line.split_whitespace() {
-            if let Some((a, b)) = tok.split_once('/') {
-                if let (Ok(cur), Ok(tot)) = (a.parse::<f64>(), b.parse::<f64>()) {
-                    if tot > 0.0 {
-                        return Some((cur / tot, format!("{cur:.0} / {tot:.0}")));
-                    }
-                }
-            }
+            let label = if names.is_empty() || pct >= 100.0 {
+                format!("{:.0}%", pct.clamp(0.0, 100.0))
+            } else {
+                format!("{:.0}% · {}：{}", pct.clamp(0.0, 100.0), s.pose_rotate_prefix, names.join(" · "))
+            };
+            return Some(((pct / 100.0).clamp(0.02, 1.0), label));
         }
         None
     }

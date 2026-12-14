@@ -158,7 +158,7 @@ const EN: Strings = Strings {
 
     grp_preview_title: "Live Dual-Camera Enrollment",
     grp_preview_desc: "Left: RGB Camera · Right: 850nm IR Camera (106-pt Yellow Landmark Dots)",
-    preview_idle_hint: "Click 'Enroll New Face' and slowly rotate your head to cover all 9 face angles",
+    preview_idle_hint: "Click 'Enroll New Face' and slowly rotate your head until coverage reaches 100%",
     preview_enrolling_hint: "Starting dual-camera live preview...",
     pose_front: "Center",
     pose_left: "Left",
@@ -277,7 +277,7 @@ const ZH_HANS: Strings = Strings {
 
     grp_preview_title: "双摄实时预览与录入",
     grp_preview_desc: "左侧：RGB 彩色摄像头 · 右侧：850nm 红外摄像头（106 点黄色特征点实时覆盖）",
-    preview_idle_hint: "点击「录入新面容」，缓慢转头 360° 覆盖全部 9 个面部角度",
+    preview_idle_hint: "点击「录入新面容」，缓慢转头直至信息采集达到 100%",
     preview_enrolling_hint: "正在开启双摄实时画面...",
     pose_front: "正视",
     pose_left: "左",
@@ -396,7 +396,7 @@ const ZH_HANT: Strings = Strings {
 
     grp_preview_title: "雙攝即時預覽與登錄",
     grp_preview_desc: "左側：RGB 彩色攝影機 · 右側：850nm 紅外攝影機（106 點黃色特徵點即時覆蓋）",
-    preview_idle_hint: "點選「登錄新面容」，緩慢轉頭 360° 覆蓋全部 9 個面部角度",
+    preview_idle_hint: "點選「登錄新面容」，緩慢轉頭直至資訊採集達到 100%",
     preview_enrolling_hint: "正在開啟雙攝即時畫面...",
     pose_front: "正視",
     pose_left: "左",

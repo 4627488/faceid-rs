@@ -1076,11 +1076,11 @@ fn cli_detect() {
     }
 }
 
-const SECTORS: [&str; 9] = ["center", "left", "right", "up", "down", "up_left", "up_right", "down_left", "down_right"];
+const REGION_NAMES: [&str; 5] = ["center", "left", "right", "up", "down"];
+const TARGET_FRAMES_PER_REGION: usize = 5;
 
-/// Classify current head pose into one of 9 3D coverage sectors (center + 8 compass directions)
-/// so the user can smoothly rotate their head in a circle (Apple Face ID style).
-fn classify_pose_sector(kps: &[(f32, f32); 5]) -> Option<usize> {
+/// Classify current head pose into 1 of 5 continuous 3D manifold regions (Center / Left / Right / Up / Down).
+fn classify_pose_region(kps: &[(f32, f32); 5]) -> usize {
     let eye_mid_x = 0.5 * (kps[0].0 + kps[1].0);
     let eye_mid_y = 0.5 * (kps[0].1 + kps[1].1);
     let mouth_mid_y = 0.5 * (kps[3].1 + kps[4].1);
@@ -1091,33 +1091,113 @@ fn classify_pose_sector(kps: &[(f32, f32); 5]) -> Option<usize> {
     let yaw = (kps[2].0 - eye_mid_x) / eye_dist;
     let pitch = (kps[2].1 - eye_mid_y) / em_dist - 0.50;
 
-    let h = if yaw <= -0.10 {
-        -1
-    } else if yaw >= 0.10 {
-        1
+    let yaw_norm = yaw / 0.11;
+    let pitch_norm = pitch / 0.055;
+    if yaw_norm.abs() < 1.0 && pitch_norm.abs() < 1.0 {
+        return 0; // center
+    }
+    if yaw_norm.abs() >= pitch_norm.abs() {
+        if yaw_norm < 0.0 { 1 } else { 2 } // left / right
+    } else if pitch_norm < 0.0 {
+        3 // up
     } else {
-        0
-    };
-    let v = if pitch <= -0.05 {
-        -1
-    } else if pitch >= 0.05 {
-        1
-    } else {
-        0
-    };
+        4 // down
+    }
+}
 
-    Some(match (h, v) {
-        (0, 0) => 0,   // center
-        (-1, 0) => 1,  // left
-        (1, 0) => 2,   // right
-        (0, -1) => 3,  // up
-        (0, 1) => 4,   // down
-        (-1, -1) => 5, // up_left
-        (1, -1) => 6,  // up_right
-        (-1, 1) => 7,  // down_left
-        (1, 1) => 8,   // down_right
-        _ => return None,
-    })
+struct PrototypeAccumulator {
+    ir_sum: [f64; EMBEDDING_DIM],
+    ir_wsum: f64,
+    ir_count: usize,
+    rgb_sum: [f64; EMBEDDING_DIM],
+    rgb_wsum: f64,
+    rgb_count: usize,
+}
+
+impl PrototypeAccumulator {
+    fn new() -> Self {
+        Self {
+            ir_sum: [0.0; EMBEDDING_DIM],
+            ir_wsum: 0.0,
+            ir_count: 0,
+            rgb_sum: [0.0; EMBEDDING_DIM],
+            rgb_wsum: 0.0,
+            rgb_count: 0,
+        }
+    }
+
+    fn add_ir(&mut self, emb: &[f32; EMBEDDING_DIM], weight: f64) {
+        for i in 0..EMBEDDING_DIM {
+            self.ir_sum[i] += (emb[i] as f64) * weight;
+        }
+        self.ir_wsum += weight;
+        self.ir_count += 1;
+    }
+
+    fn add_rgb(&mut self, emb: &[f32; EMBEDDING_DIM], weight: f64) {
+        for i in 0..EMBEDDING_DIM {
+            self.rgb_sum[i] += (emb[i] as f64) * weight;
+        }
+        self.rgb_wsum += weight;
+        self.rgb_count += 1;
+    }
+
+    fn finalize_vec(sum: &[f64; EMBEDDING_DIM], count: usize) -> Option<[f32; EMBEDDING_DIM]> {
+        if count == 0 {
+            return None;
+        }
+        let mut norm_sq = 0.0f64;
+        for &v in sum {
+            norm_sq += v * v;
+        }
+        let norm = norm_sq.sqrt();
+        if norm < 1e-6 {
+            return None;
+        }
+        let mut out = [0.0f32; EMBEDDING_DIM];
+        for i in 0..EMBEDDING_DIM {
+            out[i] = (sum[i] / norm) as f32;
+        }
+        Some(out)
+    }
+
+    fn progress_pct(&self, has_ir: bool, has_rgb: bool) -> f64 {
+        let n = match (has_ir, has_rgb) {
+            (true, true) => self.ir_count.min(self.rgb_count),
+            (true, false) => self.ir_count,
+            (false, true) => self.rgb_count,
+            (false, false) => 0,
+        }
+        .min(TARGET_FRAMES_PER_REGION);
+        if n == 0 {
+            0.0
+        } else {
+            // Coverage bonus (8%) on first hit + smooth variance-convergence (3% per extra frame) = 20% max/region
+            (8.0 + ((n - 1) as f64) * 3.0).min(20.0)
+        }
+    }
+
+    fn is_saturated(&self, has_ir: bool, has_rgb: bool) -> bool {
+        self.progress_pct(has_ir, has_rgb) >= 20.0
+    }
+
+    fn zeroize(&mut self) {
+        for slot in &mut self.ir_sum {
+            unsafe { std::ptr::write_volatile(slot, 0.0) };
+        }
+        for slot in &mut self.rgb_sum {
+            unsafe { std::ptr::write_volatile(slot, 0.0) };
+        }
+        self.ir_wsum = 0.0;
+        self.rgb_wsum = 0.0;
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
+impl Drop for PrototypeAccumulator {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Result<(), String> {
@@ -1143,30 +1223,39 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
         if let Some(ref mut ir) = ir_opt {
             let _ = ir.read_frame(300);
         }
-        let target_sectors = count.clamp(1, SECTORS.len());
-        let mut covered = [false; 9];
-        let mut covered_count = 0usize;
+        let has_ir = ir_opt.is_some();
+        let has_rgb = rgb_opt.is_some();
         let eng_name = if engines.npu.is_some() { "npu_r50" } else { "cpu_mbf" };
-        const MAX_DUP_SIM: f32 = 0.92;
 
-        // Hold last illuminated IR & RGB frames so live preview NEVER flickers black during IR pulse gaps.
+        // 5 quality-weighted pose-manifold sub-center accumulators (volatile-zeroized on Drop)
+        let mut clusters: Vec<PrototypeAccumulator> = (0..5).map(|_| PrototypeAccumulator::new()).collect();
         let mut last_ir_vis: Option<(Vec<u8>, usize, usize, Option<FaceDetection>, Option<Vec<(f32, f32)>>)> = None;
         let mut last_rgb_vis: Option<(Vec<u8>, usize, usize, Option<FaceDetection>, Option<Vec<(f32, f32)>>)> = None;
+        let mut last_pct: usize = 999;
 
-        let print_remaining = |cov: &[bool; 9], done: usize, tot: usize| {
-            let rem: Vec<&str> = SECTORS
+        let report_pct = |cls: &[PrototypeAccumulator], prev: &mut usize| -> usize {
+            let total_pct = cls
                 .iter()
-                .enumerate()
-                .filter(|(i, _)| !cov[*i])
-                .map(|(_, name)| *name)
-                .take(4)
-                .collect();
-            println!("SECTORS {done}/{tot} {}", rem.join(","));
+                .map(|c| c.progress_pct(has_ir, has_rgb))
+                .sum::<f64>()
+                .round()
+                .clamp(0.0, 100.0) as usize;
+            if total_pct != *prev {
+                let rem: Vec<&str> = cls
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| !c.is_saturated(has_ir, has_rgb))
+                    .map(|(i, _)| REGION_NAMES[i])
+                    .collect();
+                println!("PERCENT {total_pct} {}", rem.join(","));
+                *prev = total_pct;
+            }
+            total_pct
         };
-        print_remaining(&covered, 0, target_sectors);
+        report_pct(&clusters, &mut last_pct);
 
-        while covered_count < target_sectors && Instant::now() < deadline {
-            let mut cur_ir_sample: Option<(f32, BioHash, [(f32, f32); 5])> = None;
+        while Instant::now() < deadline {
+            let mut cur_ir: Option<(f32, [f32; EMBEDDING_DIM], [(f32, f32); 5])> = None;
             if let Some(ref mut ir) = ir_opt {
                 ir.trigger_emitter_if_ready();
                 if let Some(frame) = ir.read_frame(250) {
@@ -1174,7 +1263,7 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                     if lit {
                         let mut ir_det_opt = None;
                         let mut ir_lmk_opt = None;
-                        if let Some((det, _, mut emb)) = engines.detect_and_encode_best(
+                        if let Some((det, _, emb)) = engines.detect_and_encode_best(
                             &frame.rgb,
                             frame.width,
                             frame.height,
@@ -1190,9 +1279,7 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                                     )
                                     .ok();
                             }
-                            let hash = compute_biohash(&emb, &bank.salt);
-                            zeroize_f32(&mut emb);
-                            cur_ir_sample = Some((det.score, hash, det.kps));
+                            cur_ir = Some((det.score, emb, det.kps));
                             ir_det_opt = Some(det);
                         }
                         last_ir_vis = Some((frame.rgb, frame.width, frame.height, ir_det_opt, ir_lmk_opt));
@@ -1200,13 +1287,13 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                 }
             }
 
-            let mut cur_rgb_sample: Option<(f32, BioHash, [(f32, f32); 5])> = None;
+            let mut cur_rgb: Option<(f32, [f32; EMBEDDING_DIM], [(f32, f32); 5])> = None;
             if let Some(ref rgb) = rgb_opt {
                 if let Some(frame) = rgb.latest_frame() {
                     let det_thresh = if frame.metric < 30.0 { 0.45 } else { 0.55 };
                     let mut rgb_det_opt = None;
                     let mut rgb_lmk_opt = None;
-                    if let Some((det, _, mut emb)) = engines.detect_and_encode_best(
+                    if let Some((det, _, emb)) = engines.detect_and_encode_best(
                         &frame.rgb,
                         frame.width,
                         frame.height,
@@ -1222,9 +1309,7 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                                 )
                                 .ok();
                         }
-                        let hash = compute_biohash(&emb, &bank.salt);
-                        zeroize_f32(&mut emb);
-                        cur_rgb_sample = Some((det.score, hash, det.kps));
+                        cur_rgb = Some((det.score, emb, det.kps));
                         rgb_det_opt = Some(det);
                     }
                     last_rgb_vis = Some((frame.rgb, frame.width, frame.height, rgb_det_opt, rgb_lmk_opt));
@@ -1238,91 +1323,99 @@ fn cli_enroll(cfg: &Config, username: &str, sensor: &str, count: usize) -> Resul
                 );
             }
 
-            if last_cap.elapsed() < Duration::from_millis(320) {
-                if ir_opt.is_none() {
-                    thread::sleep(Duration::from_millis(35));
-                }
-                continue;
-            }
-
-            let ready = match (ir_opt.is_some(), rgb_opt.is_some()) {
-                (true, true) => cur_ir_sample.is_some() && cur_rgb_sample.is_some(),
-                (true, false) => cur_ir_sample.is_some(),
-                (false, true) => cur_rgb_sample.is_some(),
+            let ready = match (has_ir, has_rgb) {
+                (true, true) => cur_ir.is_some() && cur_rgb.is_some(),
+                (true, false) => cur_ir.is_some(),
+                (false, true) => cur_rgb.is_some(),
                 (false, false) => false,
             };
-            if !ready {
+            if !ready || last_cap.elapsed() < Duration::from_millis(180) {
+                if let Some((_, ref mut e, _)) = cur_ir {
+                    zeroize_f32(e);
+                }
+                if let Some((_, ref mut e, _)) = cur_rgb {
+                    zeroize_f32(e);
+                }
                 if ir_opt.is_none() {
-                    thread::sleep(Duration::from_millis(35));
+                    thread::sleep(Duration::from_millis(30));
                 }
                 continue;
             }
 
-            let kps = cur_rgb_sample
+            let kps = cur_rgb
                 .as_ref()
                 .map(|(_, _, k)| k)
-                .or_else(|| cur_ir_sample.as_ref().map(|(_, _, k)| k))
+                .or_else(|| cur_ir.as_ref().map(|(_, _, k)| k))
                 .unwrap();
-            let Some(sec_idx) = classify_pose_sector(kps) else {
-                continue;
-            };
-            if covered[sec_idx] {
-                continue;
-            }
+            let reg = classify_pose_region(kps);
 
-            // Anti-duplicate novelty check: reject frames that are nearly identical to already captured angles
-            let ir_existing: Vec<BioHash> = collected_ir.iter().map(|(_, h)| *h).collect();
-            let rgb_existing: Vec<BioHash> = collected_rgb.iter().map(|(_, h)| *h).collect();
-            let ir_dup = cur_ir_sample
-                .as_ref()
-                .map(|(_, h, _)| !ir_existing.is_empty() && max_biohash_similarity(&ir_existing, h) > MAX_DUP_SIM)
-                .unwrap_or(true);
-            let rgb_dup = cur_rgb_sample
-                .as_ref()
-                .map(|(_, h, _)| !rgb_existing.is_empty() && max_biohash_similarity(&rgb_existing, h) > MAX_DUP_SIM)
-                .unwrap_or(true);
-            if covered_count > 0 && ir_dup && rgb_dup {
-                continue;
+            // Quality-weighted accumulation into this pose sub-center (caps at TARGET_FRAMES_PER_REGION)
+            if !clusters[reg].is_saturated(has_ir, has_rgb) {
+                if let Some((sc, mut emb, _)) = cur_ir.take() {
+                    let w = (sc as f64).clamp(0.5, 1.0).powi(2);
+                    clusters[reg].add_ir(&emb, w);
+                    zeroize_f32(&mut emb);
+                }
+                if let Some((sc, mut emb, _)) = cur_rgb.take() {
+                    let w = (sc as f64).clamp(0.5, 1.0).powi(2);
+                    clusters[reg].add_rgb(&emb, w);
+                    zeroize_f32(&mut emb);
+                }
+                last_cap = Instant::now();
+                let pct = report_pct(&clusters, &mut last_pct);
+                println!(
+                    "SAMPLE region={} frames={} pct={pct}% engine={eng_name}",
+                    REGION_NAMES[reg],
+                    clusters[reg].ir_count.max(clusters[reg].rgb_count)
+                );
+                if pct >= 100 {
+                    break;
+                }
+            } else {
+                if let Some((_, ref mut e, _)) = cur_ir {
+                    zeroize_f32(e);
+                }
+                if let Some((_, ref mut e, _)) = cur_rgb {
+                    zeroize_f32(e);
+                }
             }
+        }
 
-            let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let ir_sc = cur_ir_sample.as_ref().map(|(s, _, _)| *s).unwrap_or(-1.0);
-            let rgb_sc = cur_rgb_sample.as_ref().map(|(s, _, _)| *s).unwrap_or(-1.0);
-            if let Some((_, h, _)) = cur_ir_sample {
-                collected_ir.push((ts, h));
+        // Consolidate denoised 512D sub-center prototypes -> irreversible 512-bit BioHashes
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let total_frames: usize = clusters.iter().map(|c| c.ir_count.max(c.rgb_count)).sum();
+        for c in &mut clusters {
+            if let Some(mut proto_ir) = PrototypeAccumulator::finalize_vec(&c.ir_sum, c.ir_count) {
+                collected_ir.push((ts, compute_biohash(&proto_ir, &bank.salt)));
+                zeroize_f32(&mut proto_ir);
             }
-            if let Some((_, h, _)) = cur_rgb_sample {
-                collected_rgb.push((ts, h));
+            if let Some(mut proto_rgb) = PrototypeAccumulator::finalize_vec(&c.rgb_sum, c.rgb_count) {
+                collected_rgb.push((ts, compute_biohash(&proto_rgb, &bank.salt)));
+                zeroize_f32(&mut proto_rgb);
             }
-            covered[sec_idx] = true;
-            covered_count += 1;
-            last_cap = Instant::now();
-            println!(
-                "PROGRESS ir+rgb {covered_count}/{target_sectors} sector={} IR={:.3} RGB={:.3} engine={eng_name}",
-                SECTORS[sec_idx],
-                ir_sc,
-                rgb_sc
-            );
-            if covered_count < target_sectors {
-                print_remaining(&covered, covered_count, target_sectors);
-            }
+            c.zeroize();
         }
 
         if collected_ir.is_empty() && collected_rgb.is_empty() {
             meta_history::clear_preview_frame();
             return Err("no IR or RGB face captured".to_string());
         }
+        println!(
+            "CONSOLIDATED frames={total_frames} -> prototypes(ir={}, rgb={}) engine={eng_name}",
+            collected_ir.len(),
+            collected_rgb.len()
+        );
         if !collected_ir.is_empty() {
             bank.ir_anchor.extend(collected_ir);
-            if bank.ir_anchor.len() > 18 {
-                let drain = bank.ir_anchor.len() - 18;
+            if bank.ir_anchor.len() > 10 {
+                let drain = bank.ir_anchor.len() - 10;
                 bank.ir_anchor.drain(0..drain);
             }
         }
         if !collected_rgb.is_empty() {
             bank.rgb_anchor.extend(collected_rgb);
-            if bank.rgb_anchor.len() > 18 {
-                let drain = bank.rgb_anchor.len() - 18;
+            if bank.rgb_anchor.len() > 10 {
+                let drain = bank.rgb_anchor.len() - 10;
                 bank.rgb_anchor.drain(0..drain);
             }
         }
